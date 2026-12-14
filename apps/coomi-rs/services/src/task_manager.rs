@@ -61,7 +61,10 @@ impl TaskStatus {
         use TaskStatus as S;
         matches!(
             (self, next),
-            (S::Queued, S::WaitingLock | S::Running | S::Cancelled)
+            (
+                S::Queued,
+                S::WaitingLock | S::Running | S::Cancelled | S::Interrupted | S::Failed,
+            )
                 | (
                     S::WaitingLock,
                     S::Running | S::PausePending | S::Cancelled | S::Interrupted | S::Conflict
@@ -739,7 +742,8 @@ impl TaskManager {
             .filter(|record| {
                 matches!(
                     record.status,
-                    TaskStatus::Running
+                    TaskStatus::Queued
+                        | TaskStatus::Running
                         | TaskStatus::WaitingLock
                         | TaskStatus::PausePending
                         | TaskStatus::AwaitingApproval
@@ -749,11 +753,16 @@ impl TaskManager {
             .map(|record| record.id.clone())
             .collect::<Vec<_>>();
         for id in ids {
-            self.transition(
+            if let Err(error) = self.transition(
                 &id,
                 TaskStatus::Interrupted,
                 Some("engine restarted; explicit retry is required"),
-            )?;
+            ) {
+                eprintln!(
+                    "[task_manager] recover_interrupted skipped task {}: {}",
+                    id, error
+                );
+            }
         }
         Ok(())
     }
@@ -1010,5 +1019,21 @@ mod tests {
             .create("two", "agent", TaskPriority::High, Vec::new())
             .expect("create high");
         assert_eq!(manager.next_queued().expect("next task").id, low.id);
+    }
+
+    #[test]
+    fn queued_task_recovers_to_interrupted_on_restart() {
+        let home = tempfile::tempdir().expect("temporary home");
+        let task_id = {
+            let manager = TaskManager::open(home.path()).expect("open manager");
+            let queued = manager
+                .create("pending", "agent", TaskPriority::Normal, Vec::new())
+                .expect("create queued task");
+            assert_eq!(queued.status, TaskStatus::Queued);
+            queued.id
+        };
+        let reopened = TaskManager::open(home.path()).expect("reopen manager after restart");
+        let recovered = reopened.get(&task_id).expect("recovered task");
+        assert_eq!(recovered.status, TaskStatus::Interrupted);
     }
 }

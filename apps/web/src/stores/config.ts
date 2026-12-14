@@ -242,6 +242,8 @@ export const useConfigStore = defineStore('config', () => {
   }
   /** 极简界面模式：工具调用折叠成一小块方框（点开才看详情），文字缩小。 */
   const minimalUi = ref(localStorage.getItem('coomi.minimalUi') !== '0')
+  /** 会话瀑布流卡片底框：开启时 AI 回复带卡片底框/边框，关闭时无底框直出排版。 */
+  const waterfallCardFrame = ref(localStorage.getItem('coomi.waterfallCardFrame') !== '0')
   const themeMode = ref<ThemeMode>(readThemeMode())
   const mottoFont = ref<MottoFont>(readMottoFont())
   function syncMottoFont(event: Event) {
@@ -470,6 +472,10 @@ export const useConfigStore = defineStore('config', () => {
   function setMinimalUi(value: boolean) {
     minimalUi.value = value
     localStorage.setItem('coomi.minimalUi', value ? '1' : '0')
+  }
+  function setWaterfallCardFrame(value: boolean) {
+    waterfallCardFrame.value = value
+    localStorage.setItem('coomi.waterfallCardFrame', value ? '1' : '0')
   }
   function togglePlanMode() { planMode.value = !planMode.value }
 
@@ -760,7 +766,7 @@ export const useConfigStore = defineStore('config', () => {
   return {
     ttsAutoRead, ttsRate, setTtsAutoRead, setTtsRate,
     mottoFont, setMottoFont,
-    permissionMode, defaultPermissionMode, planMode, themeMode, reasoningEffort, maxToolRounds, connectionSettings, globalMemory, digitalLifeEnabled, lifeGlobalMode, setLifeGlobalMode, customPrompt, productionMode, setProductionMode, berserkModel, setBerserkModel, sendMorphAnimation, setSendMorphAnimation, allAnimationsOff, setAllAnimationsOff, minimalUi, setMinimalUi, providers, activeId, loading, usingMock, lastError, subAgentSettings,
+    permissionMode, defaultPermissionMode, planMode, themeMode, reasoningEffort, maxToolRounds, connectionSettings, globalMemory, digitalLifeEnabled, lifeGlobalMode, setLifeGlobalMode, customPrompt, productionMode, setProductionMode, berserkModel, setBerserkModel, sendMorphAnimation, setSendMorphAnimation, allAnimationsOff, setAllAnimationsOff, minimalUi, setMinimalUi, waterfallCardFrame, setWaterfallCardFrame, providers, activeId, loading, usingMock, lastError, subAgentSettings,
     currentProviderId, currentModel, currentProvider, mergedProviders,
     fetchProviders, selectModel, syncDisplayModel, validateAndSelectModel, setPermissionMode, syncStartupPermission, setThemeMode, setReasoningEffort, setMaxToolRounds, fetchConnectionSettings, saveConnectionSettings, cyclePermissionMode, setDefaultPermissionMode, togglePlanMode,
     toggleGlobalMemory, syncGlobalMemoryFromEngine, setDigitalLifeEnabled, syncDigitalLifeEnabled, fetchCustomPrompt, saveCustomPrompt,

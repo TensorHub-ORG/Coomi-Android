@@ -1,31 +1,47 @@
 package app.coomi;
 
 import android.content.Context;
+import android.os.Build;
 
 import com.termux.shared.termux.TermuxConstants;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import android.os.Build;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
+/**
+ * 备份归档（API 24+ 安全，防无限写入磁盘与软链接死循环）：
+ * - EOF 判断使用 `read > 0`（防止文件被追加时 read==0 无限循环写满磁盘）
+ * - canonical path 目录去重 + 符号链接跳过（防目录环）
+ * - 排除归档自身文件与 runtime-v2 / cache / code-tunnel / downloads
+ * - 单文件 512MB、总归档 1.5GB、总时长 20 分钟三道硬上限
+ */
 final class CoomiBackupArchive {
     private CoomiBackupArchive() {}
 
     interface ProgressListener {
         void onProgress(String stage, long processedBytes, long totalBytes);
     }
+
+    /** 单个文件最多读取 512 MB：超过视为正在增长的日志/数据库，截断当前 entry。 */
+    private static final long MAX_ENTRY_BYTES = 512L * 1024 * 1024;
+    /** 归档总大小上限 1.5 GB：触顶立即中止并清理半成品，绝不写满手机存储。 */
+    private static final long MAX_ARCHIVE_BYTES = 1536L * 1024 * 1024;
+    /** 整次备份超时上限 20 分钟。 */
+    private static final long MAX_DURATION_MS = 20L * 60 * 1000;
 
     static File create(Context context) throws Exception {
         return create(context, null);
@@ -35,23 +51,25 @@ final class CoomiBackupArchive {
         File home = new File(CoomiConstants.COOMI_CONFIG_DIR);
         File virtualHome = new File(TermuxConstants.TERMUX_HOME_DIR_PATH);
         notifyProgress(listener, "正在扫描备份内容", 0, 0);
-        long totalBytes = countDirectoryBytes(home, false, true)
-            + countDirectoryBytes(virtualHome, true, true);
 
-        // 用户反馈：备份一直卡在压缩。根因是 coomi-home 整目录打包把 runtime-v2
-        //（1.1GB 解包的 Ubuntu rootfs + 311MB 下载包）也压了进去——与文案
-        //「不包含运行环境和缓存」不符。统一在此排除。
-        long[] processedBytes = {0};
+        Set<String> scanVisited = new HashSet<>();
+        long totalBytes = countDirectoryBytes(home, false, true, scanVisited)
+            + countDirectoryBytes(virtualHome, true, true, scanVisited);
+
         notifyProgress(listener, "正在压缩备份", 0, totalBytes);
         File archive = File.createTempFile("coomi-backup-", ".zip", context.getCacheDir());
+        String archivePath = archive.getCanonicalPath();
+        Guard guard = new Guard(listener, totalBytes, archive, archivePath);
         boolean complete = false;
         try (ZipOutputStream output = new ZipOutputStream(new FileOutputStream(archive))) {
-            addDirectory(output, home, "coomi-home", listener, processedBytes, totalBytes);
-            addUserData(output, virtualHome, "user-data", true, listener, processedBytes, totalBytes);
-            addMcpFiles(output, new File(home, "config/mcp_servers.json"), listener, processedBytes, totalBytes);
+            addDirectory(output, home, "coomi-home", guard);
+            addUserData(output, virtualHome, "user-data", true, guard);
+            addMcpFiles(output, new File(home, "config/mcp_servers.json"), guard);
             complete = true;
         } finally {
-            if (!complete) archive.delete();
+            if (!complete) {
+                archive.delete();
+            }
         }
         notifyProgress(listener, "正在校验备份", totalBytes, totalBytes);
         verify(archive);
@@ -64,24 +82,83 @@ final class CoomiBackupArchive {
         }
     }
 
+    private static final class Guard {
+        final ProgressListener listener;
+        final long totalBytes;
+        final File archive;
+        final String archivePath;
+        final AtomicLong processed = new AtomicLong(0);
+        final Set<String> visitedDirs = new HashSet<>();
+        final long startedAt = System.currentTimeMillis();
+
+        Guard(ProgressListener listener, long totalBytes, File archive, String archivePath) {
+            this.listener = listener;
+            this.totalBytes = totalBytes;
+            this.archive = archive;
+            this.archivePath = archivePath;
+        }
+
+        void onBytes(long count) {
+            long done = processed.addAndGet(count);
+            if (listener != null) {
+                listener.onProgress("正在压缩备份", done, totalBytes);
+            }
+            checkLimits();
+        }
+
+        void checkLimits() {
+            if (archive.length() > MAX_ARCHIVE_BYTES) {
+                throw new IllegalStateException(
+                    "备份内容超过 1.5 GB 上限，已中止。请先清理下载目录或大文件后重试");
+            }
+            if (System.currentTimeMillis() - startedAt > MAX_DURATION_MS) {
+                throw new IllegalStateException("备份超时（超过 20 分钟），已中止");
+            }
+        }
+
+        boolean enterDirectory(File directory) {
+            String path;
+            try {
+                path = directory.getCanonicalPath();
+            } catch (Exception error) {
+                return false;
+            }
+            return visitedDirs.add(path);
+        }
+
+        boolean isArchive(File file) {
+            try {
+                return file.getCanonicalPath().equals(archivePath);
+            } catch (Exception error) {
+                return false;
+            }
+        }
+    }
+
     /** coomi-home 顶层不参与备份的目录：运行环境与缓存（与功能文案一致）。 */
     private static boolean isExcludedHomeEntry(String name) {
-        String lower = name == null ? "" : name.toLowerCase();
+        String lower = name == null ? "" : name.toLowerCase(Locale.US);
         return lower.equals("runtime-v2") || lower.equals("cache")
             || lower.equals("code-tunnel") || lower.equals("downloads");
     }
 
     private static void addDirectory(ZipOutputStream output, File directory, String prefix,
-                                     ProgressListener listener, long[] processedBytes, long totalBytes) throws Exception {
+                                     Guard guard) throws Exception {
+        if (!guard.enterDirectory(directory)) return;
         File[] children = directory.listFiles();
         if (children == null) return;
         boolean homeRoot = prefix.equals("coomi-home");
         for (File child : children) {
-            if (isSymbolicLink(child)) continue; // 防符号链接循环导致"卡死"
+            guard.checkLimits();
+            if (isSymbolicLink(child)) continue;
+            if (guard.isArchive(child)) continue;
             if (homeRoot && isExcludedHomeEntry(child.getName())) continue;
             String name = prefix + "/" + child.getName();
-            if (child.isDirectory()) addDirectory(output, child, name, listener, processedBytes, totalBytes);
-            else addFile(output, name, child, listener, processedBytes, totalBytes);
+            if (child.isDirectory()) {
+                addDirectory(output, child, name, guard);
+            } else if (child.isFile()) {
+                addFile(output, name, child, guard);
+            }
         }
     }
 
@@ -92,22 +169,34 @@ final class CoomiBackupArchive {
             } catch (Exception ignored) { /* fall through */ }
         }
         try {
-            return !file.getCanonicalPath().equals(file.getAbsolutePath());
+            File parent = file.getParentFile();
+            File canonicalInCanonicalParent = parent == null
+                ? file
+                : new File(parent.getCanonicalFile(), file.getName());
+            return !canonicalInCanonicalParent.getCanonicalFile()
+                .equals(canonicalInCanonicalParent.getAbsoluteFile());
         } catch (Exception ignored) {
             return false;
         }
     }
 
     private static void addUserData(ZipOutputStream output, File directory, String prefix, boolean root,
-                                    ProgressListener listener, long[] processedBytes, long totalBytes) throws Exception {
+                                    Guard guard) throws Exception {
+        if (!guard.enterDirectory(directory)) return;
         File[] children = directory.listFiles();
         if (children == null) return;
         for (File child : children) {
+            guard.checkLimits();
+            if (isSymbolicLink(child)) continue;
             String name = child.getName();
             if ((root && ".coomi".equals(name)) || isEnvironmentEntry(name)) continue;
+            if (guard.isArchive(child)) continue;
             String entryName = prefix + "/" + name;
-            if (child.isDirectory()) addUserData(output, child, entryName, false, listener, processedBytes, totalBytes);
-            else addFile(output, entryName, child, listener, processedBytes, totalBytes);
+            if (child.isDirectory()) {
+                addUserData(output, child, entryName, false, guard);
+            } else if (child.isFile()) {
+                addFile(output, entryName, child, guard);
+            }
         }
     }
 
@@ -121,8 +210,7 @@ final class CoomiBackupArchive {
             || lower.equals(".bashrc") || lower.equals(".zshrc") || lower.equals(".profile");
     }
 
-    private static void addMcpFiles(ZipOutputStream output, File config, ProgressListener listener,
-                                    long[] processedBytes, long totalBytes) throws Exception {
+    private static void addMcpFiles(ZipOutputStream output, File config, Guard guard) throws Exception {
         JSONObject root = readJson(config);
         JSONObject servers = root == null ? null : root.optJSONObject("servers");
         if (servers == null) return;
@@ -145,12 +233,13 @@ final class CoomiBackupArchive {
             if (!source.exists()) continue;
             source = source.getCanonicalFile();
             if (!isInside(termuxHome, source)) continue;
-            // Normal files under Termux HOME are already present in user-data. Packaging them
-            // again under mcp-files made large local MCP projects duplicate the backup payload.
             if (isIncludedInUserData(termuxHome, source)) continue;
             String archivePath = "mcp-files/files/" + index++;
-            if (source.isDirectory()) addDirectory(output, source, archivePath, listener, processedBytes, totalBytes);
-            else addFile(output, archivePath, source, listener, processedBytes, totalBytes);
+            if (source.isDirectory()) {
+                addDirectory(output, source, archivePath, guard);
+            } else if (source.isFile()) {
+                addFile(output, archivePath, source, guard);
+            }
             JSONObject item = new JSONObject();
             item.put("archive", archivePath);
             item.put("original", source.getAbsolutePath());
@@ -169,38 +258,53 @@ final class CoomiBackupArchive {
     }
 
     private static void addFile(ZipOutputStream output, String name, File source,
-                                ProgressListener listener, long[] processedBytes, long totalBytes) throws Exception {
-        if (!source.isFile()) return;
+                                Guard guard) throws Exception {
+        if (!source.isFile() || guard.isArchive(source)) return;
         output.putNextEntry(new ZipEntry(name));
+        long written = 0;
         try (InputStream input = new FileInputStream(source)) {
             byte[] buffer = new byte[65536];
             int read;
-            while ((read = input.read(buffer)) >= 0) {
+            while ((read = input.read(buffer)) > 0) {
                 output.write(buffer, 0, read);
-                processedBytes[0] += read;
-                notifyProgress(listener, "正在压缩备份", processedBytes[0], totalBytes);
+                written += read;
+                guard.onBytes(read);
+                if (written > MAX_ENTRY_BYTES) {
+                    break;
+                }
             }
         }
         output.closeEntry();
     }
 
-    private static long countDirectoryBytes(File directory, boolean userData, boolean root) {
+    private static long countDirectoryBytes(File directory, boolean userData, boolean root, Set<String> visited) {
+        try {
+            if (!visited.add(directory.getCanonicalPath())) return 0;
+        } catch (Exception ignored) {
+            return 0;
+        }
         File[] children = directory.listFiles();
         if (children == null) return 0;
         long total = 0;
         for (File child : children) {
             String name = child.getName();
             if (userData && ((root && ".coomi".equals(name)) || isEnvironmentEntry(name))) continue;
-            if (root && isExcludedHomeEntry(child.getName())) continue;
+            if (!userData && root && isExcludedHomeEntry(name)) continue;
             if (isSymbolicLink(child)) continue;
-            if (child.isDirectory()) total += countDirectoryBytes(child, userData, false);
-            else if (child.isFile()) total += Math.max(0, child.length());
+            if (child.isDirectory()) total += countDirectoryBytes(child, userData, false, visited);
+            else if (child.isFile()) total += Math.min(MAX_ENTRY_BYTES, Math.max(0, child.length()));
         }
         return total;
     }
 
+    /** API 24+ safe relative path calculation (avoids java.io.File.toPath() which requires API 26). */
     private static boolean isIncludedInUserData(File home, File source) throws Exception {
-        String relative = home.toPath().relativize(source.toPath()).toString();
+        String homePath = home.getCanonicalPath();
+        String sourcePath = source.getCanonicalPath();
+        if (sourcePath.equals(homePath)) return true;
+        String prefix = homePath.endsWith(File.separator) ? homePath : homePath + File.separator;
+        if (!sourcePath.startsWith(prefix)) return false;
+        String relative = sourcePath.substring(prefix.length());
         if (relative.isEmpty()) return true;
         String[] parts = relative.split("[\\\\/]");
         if (parts.length == 0 || ".coomi".equals(parts[0])) return false;
@@ -215,11 +319,11 @@ final class CoomiBackupArchive {
     private static JSONObject readJson(File file) {
         if (!file.isFile()) return null;
         try (InputStream input = new FileInputStream(file)) {
-            byte[] bytes = new byte[(int) file.length()];
+            byte[] bytes = new byte[(int) Math.min(file.length(), 4 * 1024 * 1024)];
             int offset = 0;
             while (offset < bytes.length) {
                 int read = input.read(bytes, offset, bytes.length - offset);
-                if (read < 0) break;
+                if (read <= 0) break;
                 offset += read;
             }
             return new JSONObject(new String(bytes, 0, offset, "UTF-8"));

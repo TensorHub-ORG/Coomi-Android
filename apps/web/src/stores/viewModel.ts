@@ -1,4 +1,4 @@
-import type { ToolAccess, UserQuestion } from '@/protocol/events'
+import type { HtmlPreviewPayload, ToolAccess, UserQuestion } from '@/protocol/events'
 import type { ChatAttachment } from '@/utils/attachments'
 
 export type ToolCardStatus = 'starting' | 'running' | 'success' | 'error' | 'awaiting_approval' | 'cache_hit' | 'cancelled'
@@ -21,6 +21,8 @@ export interface ToolCard {
   images?: string[]
   /** show_image 历史恢复但图片数据不可用（如已被上下文压缩清理）。 */
   imageMissing?: boolean
+  /** show_html 工具返回的沙箱预览页面（常显于折叠区外）。 */
+  htmlPreview?: HtmlPreviewPayload
 }
 
 export interface AssistantMessage { kind: 'assistant'; id: string; mid: string; content: string; streaming: boolean; life?: boolean }

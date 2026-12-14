@@ -86,8 +86,8 @@ android {
         minSdkVersion project.properties.minSdkVersion.toInteger()
         targetSdkVersion coomiTargetSdk
         // Keep the executable Termux bootstrap security domain for v1.4.0.
-        versionCode 95
-        versionName "1.5.0-test.5"
+        versionCode 96
+        versionName "1.5.0"
 
         if (coomiVersionCodeOverride != null) versionCode = coomiVersionCodeOverride
         if (appVersionName) versionName = appVersionName
@@ -216,10 +216,14 @@ android {
 
     applicationVariants.all { variant ->
         variant.outputs.all { output ->
-            def tag = apkVersionTag ? apkVersionTag : project.ext.packageVariant + "-" + variant.buildType.name
-            outputFileName = new File(coomiDevBuild
-                ? "CoomiDev-${variant.versionName}-${variant.buildType.name}-arm64-v8a.apk"
-                : "coomi-app_" + tag + "_arm64-v8a.apk")
+            def defaultName = coomiDevBuild
+                ? "CoomiDev-Android-arm64-v${variant.versionName}-${variant.buildType.name}.apk"
+                : (variant.buildType.name == "release"
+                    ? "Coomi-Android-arm64-v${variant.versionName}.apk"
+                    : "Coomi-Android-arm64-v${variant.versionName}-${variant.buildType.name}.apk")
+            outputFileName = new File(apkVersionTag
+                ? "coomi-app_${apkVersionTag}_arm64-v8a.apk"
+                : defaultName)
         }
     }
 

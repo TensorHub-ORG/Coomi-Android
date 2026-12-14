@@ -1,10 +1,10 @@
 export const CATEGORY_META = [
-  { key: 'system_tools', label: '系统工具', color: '#5793e8' },
-  { key: 'messages', label: '消息', color: '#62b89e' },
-  { key: 'skills', label: '技能', color: '#b799e5' },
-  { key: 'mcp_tools', label: 'MCP 工具', color: '#dcad60' },
-  { key: 'system_prompt', label: '系统提示', color: '#d58198' },
-  { key: 'other', label: '其他', color: '#929aa9' },
+  { key: 'system_tools', label: '系统工具', color: '#4f74f9' },
+  { key: 'messages', label: '消息', color: '#14b8a6' },
+  { key: 'skills', label: '技能', color: '#8b5cf6' },
+  { key: 'mcp_tools', label: 'MCP 工具', color: '#f59e0b' },
+  { key: 'system_prompt', label: '系统提示', color: '#f43f5e' },
+  { key: 'other', label: '其他', color: '#0ea5e9' },
 ] as const
 export function nonnegative(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : 0

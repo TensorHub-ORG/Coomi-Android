@@ -68,5 +68,6 @@ function toggle() { if (props.notice.detail) open.value = !open.value }
   color: var(--code-text); white-space: pre-wrap; word-break: break-word;
   max-height: 260px; overflow-y: auto;
 }
+.notice-detail pre::-webkit-scrollbar-track { margin-block: 8px; }
 
 </style>

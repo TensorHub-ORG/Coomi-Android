@@ -101,11 +101,17 @@ pub struct ChatMessage {
     pub id: String,
     pub role: Role,
     pub content: String,
-    /// Display-only reasoning; never replayed to a provider or summarizer.
+    /// Display-only reasoning; replayed only for active-turn tool-call messages
+    /// when required by reasoning models, never across new user turns.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_state: Option<String>,
+    /// Provider-structured reasoning details (e.g. OpenRouter `reasoning_details`
+    /// items, including signed/encrypted payloads) preserved only on active-turn
+    /// tool-call assistant messages and never displayed in the UI.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_details: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +155,7 @@ impl ChatMessage {
             tool_call_id: None,
             reasoning: String::new(),
             reasoning_state: None,
+            reasoning_details: Vec::new(),
             compaction_summary: false,
             internal: false,
             life_proactive: false,
@@ -166,6 +173,7 @@ impl ChatMessage {
             tool_call_id: Some(call_id.into()),
             reasoning: String::new(),
             reasoning_state: None,
+            reasoning_details: Vec::new(),
             compaction_summary: false,
             internal: false,
             life_proactive: false,
@@ -183,6 +191,7 @@ impl ChatMessage {
             tool_call_id: None,
             reasoning: String::new(),
             reasoning_state: None,
+            reasoning_details: Vec::new(),
             compaction_summary: false,
             internal: false,
             life_proactive: false,
@@ -437,6 +446,8 @@ impl TokenUsage {
 #[derive(Clone, Debug, Default)]
 pub struct ModelResponse {
     pub content: String,
+    pub reasoning: String,
+    pub reasoning_details: Vec<Value>,
     pub tool_calls: Vec<ToolCall>,
     /// Tool calls that were rejected before execution because their arguments
     /// could not be normalized to a JSON object.
@@ -496,6 +507,13 @@ impl std::fmt::Display for ProviderRequestError {
 impl std::error::Error for ProviderRequestError {}
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct HtmlPreview {
+    pub title: String,
+    pub html: String,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ToolResult {
     pub success: bool,
     pub output: String,
@@ -503,9 +521,19 @@ pub struct ToolResult {
     pub loop_state: Option<LoopState>,
     pub additional_context: Option<String>,
     pub images: Vec<ImageContent>,
+    pub html_preview: Option<HtmlPreview>,
 }
 
 impl ToolResult {
+    pub fn with_html_preview(mut self, title: &str, html: &str, height: u32) -> Self {
+        self.html_preview = Some(HtmlPreview {
+            title: title.to_owned(),
+            html: html.to_owned(),
+            height,
+        });
+        self
+    }
+
     pub fn success(output: impl Into<String>) -> Self {
         Self {
             success: true,
@@ -514,6 +542,7 @@ impl ToolResult {
             loop_state: None,
             additional_context: None,
             images: Vec::new(),
+            html_preview: None,
         }
     }
 
@@ -525,6 +554,7 @@ impl ToolResult {
             loop_state: None,
             additional_context: None,
             images: Vec::new(),
+            html_preview: None,
         }
     }
 

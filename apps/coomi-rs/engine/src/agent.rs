@@ -207,15 +207,41 @@ impl Agent {
         approval: &dyn ApprovalHandler,
         observer: &dyn AgentObserver,
     ) -> Result<String, AgentError> {
-        self.run_accounted_turn(
+        self.run_turn_with_images(
             session,
-            ChatMessage::user(prompt),
+            prompt,
+            Vec::new(),
             provider,
             tools,
             approval,
             observer,
         )
         .await
+    }
+
+    /// 携带用户附带图片发起一轮对话（每项为 `(media_type, raw_bytes)`）。
+    pub async fn run_turn_with_images(
+        &self,
+        session: &mut Session,
+        prompt: impl Into<String>,
+        images: Vec<(String, Vec<u8>)>,
+        provider: &dyn ModelProvider,
+        tools: &dyn ToolRuntime,
+        approval: &dyn ApprovalHandler,
+        observer: &dyn AgentObserver,
+    ) -> Result<String, AgentError> {
+        let mut message = ChatMessage::user(prompt);
+        if !images.is_empty() {
+            use base64::Engine as _;
+            for (media_type, bytes) in images {
+                message.images.push(crate::ImageContent {
+                    media_type,
+                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                });
+            }
+        }
+        self.run_accounted_turn(session, message, provider, tools, approval, observer)
+            .await
     }
 
     /// Check each real user task at most once, including across persisted reloads.
@@ -488,7 +514,14 @@ impl Agent {
                 let result = provider.complete_stream(request.clone(), &stream_observer).await;
                 guard.armed = false;
                 drop(guard);
-                let reasoning = buffer.into_inner().unwrap_or_else(|p| p.into_inner());
+                let mut reasoning = buffer.into_inner().unwrap_or_else(|p| p.into_inner());
+                if let Ok(ref response) = result
+                    && reasoning.is_empty()
+                    && !response.reasoning.is_empty()
+                {
+                    reasoning = response.reasoning.clone();
+                    observer.on_event(&AgentEvent::ReasoningDelta(reasoning.clone()));
+                }
                 observer.on_event(&AgentEvent::ReasoningCompleted);
                 match result {
                     Ok(response) => break (response, reasoning),
@@ -505,7 +538,8 @@ impl Agent {
                     Err(error)
                         if !image_retry_used
                             && request_has_images(&request)
-                            && is_image_compatibility_error(&error) =>
+                            && (is_image_compatibility_error(&error)
+                                || (is_transient_provider_error(&error) && retry_attempt >= 1)) =>
                     {
                         image_retry_used = true;
                         vision_replay = false;
@@ -518,7 +552,7 @@ impl Agent {
                             attempt: 1,
                             max_attempts: 1,
                             delay_ms: 0,
-                            message: "当前模型拒绝图片内容，正在切换为纯文本恢复".into(),
+                            message: "带图请求失败，正在切换为纯文本继续".into(),
                         });
                     }
                     Err(error)
@@ -553,11 +587,18 @@ impl Agent {
             // 解析为原生调用执行，并从内容中剥离该片段；提示词侧同时要求遵守原生协议。
             let mut response_content = response.content;
             let mut response_tool_calls = response.tool_calls;
+            let mut reasoning = reasoning;
             if response_tool_calls.is_empty() && !response_content.is_empty() {
                 if let Some(alias_calls) = parse_executable_xml_calls(&response_content) {
                     response_tool_calls = alias_calls;
                     response_content = strip_alias_xml(&response_content);
                 }
+            }
+            if response_content.trim().is_empty() {
+                response_content.clear();
+            }
+            if reasoning.trim().is_empty() {
+                reasoning.clear();
             }
 
             session.usage.add(&response.usage);
@@ -573,12 +614,20 @@ impl Agent {
             } else {
                 Vec::new()
             };
-            let mut message = ChatMessage::assistant(response_content.clone(), recorded_tool_calls);
-            if !reasoning.is_empty() {
-                message.reasoning = reasoning;
-                message.reasoning_state = Some("complete".into());
+            let has_payload = !response_content.is_empty()
+                || !recorded_tool_calls.is_empty()
+                || !reasoning.is_empty();
+            if has_payload {
+                let mut message = ChatMessage::assistant(response_content.clone(), recorded_tool_calls);
+                if !reasoning.is_empty() {
+                    message.reasoning = reasoning;
+                    message.reasoning_state = Some("complete".into());
+                }
+                if !message.tool_calls.is_empty() && !response.reasoning_details.is_empty() {
+                    message.reasoning_details = response.reasoning_details;
+                }
+                session.messages.push(message);
             }
-            session.messages.push(message);
             session.context.observe_usage(
                 &response.usage,
                 &self.system_prompt,
@@ -762,6 +811,9 @@ impl Agent {
         // vision. Keep the textual tool result while never replaying image payloads.
         for message in &mut normalized {
             message.images.clear();
+            message.reasoning.clear();
+            message.reasoning_state = None;
+            message.reasoning_details.clear();
             message.content = sanitize_long_encoded_data(&message.content);
             for item in &mut message.provider_items {
                 sanitize_json_encoded_data(item);
@@ -1071,12 +1123,38 @@ fn is_usage_limit_error(error: &AgentError) -> bool {
         || text.contains("quota")
 }
 
-/// Provider input deliberately excludes local display metadata, including partial
-/// reasoning-only messages from failed/cancelled requests.
+/// Provider input excludes display metadata and partial reasoning-only messages
+/// from failed/cancelled requests. Within the active user turn only, tool-calling
+/// assistant messages keep `reasoning` and `reasoning_details` so reasoning models
+/// that require thought pass-back during multi-step tool loops succeed; earlier
+/// turns and final answers always strip reasoning.
 fn provider_history(messages: &[ChatMessage]) -> Vec<ChatMessage> {
-    messages.iter().filter(|m| !(m.role == crate::Role::Assistant && m.content.is_empty()
-        && m.tool_calls.is_empty() && m.provider_items.is_empty() && !m.reasoning.is_empty()))
-        .cloned().map(|mut m| { m.reasoning.clear(); m.reasoning_state = None; m }).collect()
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m.role == crate::Role::User && !m.internal);
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            !(m.role == crate::Role::Assistant
+                && m.content.is_empty()
+                && m.tool_calls.is_empty()
+                && m.provider_items.is_empty()
+                && !m.reasoning.is_empty())
+        })
+        .map(|(idx, m)| {
+            let mut m = m.clone();
+            let keep_active_tool_reasoning = last_user_idx.is_some_and(|u| idx > u)
+                && m.role == crate::Role::Assistant
+                && !m.tool_calls.is_empty();
+            m.reasoning_state = None;
+            if !keep_active_tool_reasoning {
+                m.reasoning.clear();
+                m.reasoning_details.clear();
+            }
+            m
+        })
+        .collect()
 }
 
 fn save_partial_reasoning(session: &mut Session, reasoning: String, state: &str) {
@@ -1113,11 +1191,17 @@ struct ObserverStream<'a> {
 
 impl ModelStreamObserver for ObserverStream<'_> {
     fn on_text_delta(&self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
         self.observer
             .on_event(&AgentEvent::TextDelta(delta.to_owned()));
     }
 
     fn on_reasoning_delta(&self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
         // Bound one attempt to 512 KiB and keep UTF-8 boundaries intact.
         let mut buffer = self.reasoning.lock().unwrap_or_else(|p| p.into_inner());
         let mut end = delta.len().min((512_usize * 1024).saturating_sub(buffer.len()));
@@ -2239,5 +2323,46 @@ mod reliability_tests {
         assert!(parse_executable_xml_calls(&format!("Example: <dots_function_call>{call}</dots_function_call>")).is_none());
         assert!(parse_executable_xml_calls(&format!("```xml\n<dots_function_call>{call}</dots_function_call>\n```")).is_none());
         assert!(parse_executable_xml_calls(&format!("<dots_function_call>{call}</dots_function_call>")).is_some());
+    }
+
+    #[test]
+    fn provider_history_keeps_reasoning_only_for_active_turn_tool_calls() {
+        let call = crate::ToolCall {
+            id: "c1".into(),
+            name: "echo".into(),
+            arguments: json!({"value": "ok"}),
+        };
+        let mut old_tool_asst = ChatMessage::assistant("", vec![call.clone()]);
+        old_tool_asst.reasoning = "turn 1 thought".into();
+        old_tool_asst.reasoning_state = Some("complete".into());
+        old_tool_asst.reasoning_details = vec![json!({"type":"reasoning.text","text":"turn 1 thought"})];
+
+        let mut old_final = ChatMessage::assistant("turn 1 answer", Vec::new());
+        old_final.reasoning = "turn 1 final thought".into();
+
+        let mut active_tool_asst = ChatMessage::assistant("", vec![call]);
+        active_tool_asst.reasoning = "turn 2 thought".into();
+        active_tool_asst.reasoning_state = Some("complete".into());
+        active_tool_asst.reasoning_details = vec![json!({"type":"reasoning.encrypted","data":"rt1.0.sig"})];
+
+        let history = vec![
+            ChatMessage::user("first question"),
+            old_tool_asst,
+            ChatMessage::tool("c1", "res1"),
+            old_final,
+            ChatMessage::user("second question"),
+            active_tool_asst,
+            ChatMessage::tool("c1", "res2"),
+        ];
+        let out = provider_history(&history);
+        // Earlier turn tool call & final answer must have reasoning stripped
+        assert!(out[1].reasoning.is_empty());
+        assert!(out[1].reasoning_details.is_empty());
+        assert!(out[1].reasoning_state.is_none());
+        assert!(out[3].reasoning.is_empty());
+        // Active turn tool call keeps reasoning & reasoning_details, strips display state
+        assert_eq!(out[5].reasoning, "turn 2 thought");
+        assert_eq!(out[5].reasoning_details.len(), 1);
+        assert!(out[5].reasoning_state.is_none());
     }
 }

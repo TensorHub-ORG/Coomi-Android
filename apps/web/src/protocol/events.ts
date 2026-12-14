@@ -28,7 +28,8 @@ export interface ReasoningEndEvent { event_type: 'reasoning_end' }
 export interface ReasoningChunkEvent { event_type: 'reasoning_chunk'; content: string }
 export interface ToolStartEvent { event_type: 'tool_start'; call_id: string; tool_name: string; arguments: Record<string, unknown> }
 export interface ToolRunningEvent { event_type: 'tool_running'; call_id: string; tool_name: string }
-export interface ToolDoneEvent { event_type: 'tool_done'; call_id: string; tool_name: string; elapsed: number; result_preview: string; is_error: boolean; images?: string[] }
+export interface HtmlPreviewPayload { title: string; html: string; height?: number }
+export interface ToolDoneEvent { event_type: 'tool_done'; call_id: string; tool_name: string; elapsed: number; result_preview: string; is_error: boolean; images?: string[]; html_preview?: HtmlPreviewPayload | null }
 export interface ToolCacheHitEvent { event_type: 'tool_cache_hit'; call_id: string; tool_name: string }
 export interface UsageUpdateEvent {
   event_type: 'usage_update'

@@ -29,7 +29,8 @@ onBeforeUnmount(() => unregisterBack?.())
 <style scoped>
 .bar {
   display: flex; align-items: center; gap: 4px; flex-shrink: 0;
-  padding: calc(var(--safe-top) + 6px) 8px 6px;
+  min-height: 54px;
+  padding: calc(var(--safe-top) + 6px) 10px 6px;
   background: var(--bg); border-bottom: 1px solid var(--border);
 }
 .title { flex: 1; min-width: 0; font-size: 16.5px; font-weight: 650; color: var(--text); }

@@ -62,7 +62,7 @@ function toggle() {
     </button>
     <div class="process-wrap" :class="{ open, live: block.running }">
       <div class="process-inner">
-        <div v-if="mounted" class="process-content"><TimelineEntry v-for="entry in block.blocks" :key="entry.key" :block="entry" /></div>
+        <div v-if="mounted" class="process-content"><TimelineEntry v-for="entry in block.blocks" :key="entry.key" :block="entry" :in-process="true" /></div>
       </div>
     </div>
   </section>

@@ -131,3 +131,60 @@ test('distinct turn IDs cannot collapse tools across task boundaries', () => {
   assert.equal(blocks.length, 2)
   assert.notEqual(blocks[0].key, blocks[1].key)
 })
+
+test('blank or whitespace-only assistant and reasoning cards never split process blocks or hijack final answers', () => {
+  const items: Timelineitem[] = [
+    { kind: 'user', id: 'u1', mid: 'u1', content: 'analyze image', turnId: 'u1' },
+    { kind: 'reasoning', id: 'r1', content: 'We need to inspect', expanded: false, streaming: false, turnId: 'u1' },
+    { kind: 'assistant', id: 'blank1', mid: '', content: '', streaming: false, turnId: 'u1' },
+    { kind: 'assistant', id: 'ws1', mid: 'm1', content: '  \n\t ', streaming: false, turnId: 'u1' },
+    { ...tool('t1'), turnId: 'u1' },
+    { kind: 'reasoning', id: 'r_empty', content: '   ', expanded: false, streaming: false, turnId: 'u1' },
+    { kind: 'reasoning', id: 'r2', content: 'Now summarizing', expanded: false, streaming: true, turnId: 'u1' },
+    { kind: 'assistant', id: 'stream_blank', mid: '', content: '', streaming: true, turnId: 'u1' },
+  ]
+  const live = buildTimelineBlocks(items, true)
+  assert.deepEqual(live.map(b => b.t), ['one', 'process'])
+  assert.equal(live[1].t === 'process' ? live[1].blocks.length : 0, 3)
+
+  // Once a real answer arrives, only the non-empty assistant becomes the final answer
+  const withAnswer: Timelineitem[] = [
+    ...items,
+    { kind: 'assistant', id: 'final', mid: 'f1', content: 'Here is the result.', streaming: false, turnId: 'u1' },
+    { kind: 'assistant', id: 'trailing_blank', mid: '', content: ' \n ', streaming: false, turnId: 'u1' },
+  ]
+  const done = buildTimelineBlocks(withAnswer, false)
+  assert.deepEqual(done.map(b => b.t), ['one', 'process', 'one'])
+  assert.equal(done[2].t === 'one' && done[2].item.kind === 'assistant' ? done[2].item.content : '', 'Here is the result.')
+})
+
+test('intermediate assistant narration followed by more tools stays inside one unified process block', () => {
+  const items: Timelineitem[] = [
+    { kind: 'user', id: 'u1', mid: 'u1', content: 'search hot news', turnId: 'u1' },
+    { kind: 'reasoning', id: 'r1', content: 'Stage 1', expanded: false, streaming: false, turnId: 'u1' },
+    { kind: 'assistant', id: 'a1', mid: 'a1', content: 'Searching now...', streaming: false, turnId: 'u1' },
+    { ...tool('t1'), turnId: 'u1' },
+    { kind: 'reasoning', id: 'r2', content: 'Stage 2', expanded: false, streaming: false, turnId: 'u1' },
+    { kind: 'assistant', id: 'a2', mid: 'a2', content: 'Broad results, fetching directly...', streaming: false, turnId: 'u1' },
+    { ...tool('t2'), status: 'running', turnId: 'u1' },
+  ]
+  const live = buildTimelineBlocks(items, true)
+  assert.deepEqual(live.map(b => b.t), ['one', 'process'])
+  assert.equal(live[1].t === 'process' ? live[1].blocks.length : 0, 6)
+})
+
+test('MessageBubble hides actions in process/executing turns, adapts selection, and toggles card frame', async () => {
+  const bubble = await readFile(new URL('../src/components/MessageBubble.vue', import.meta.url), 'utf8')
+  const css = await readFile(new URL('../src/styles/global.css', import.meta.url), 'utf8')
+  assert.match(bubble, /v-else-if="hasAssistantContent"/)
+  assert.match(bubble, /v-if="showAssistantActions"/)
+  assert.match(bubble, /!props\.inProcess/)
+  assert.match(bubble, /!isExecutingTurn\.value/)
+  assert.match(bubble, /'response-card': showCardFrame, 'response-flat': !showCardFrame/)
+  assert.match(bubble, /\.bubble::selection/)
+  assert.match(bubble, /--user-selection-bg/)
+  assert.match(bubble, /--user-selection-text/)
+  // All 11 themes (root light + 10 explicit data-theme blocks) must define user selection tokens
+  assert.equal((css.match(/--user-selection-bg:/g) ?? []).length, 11)
+  assert.equal((css.match(/--user-selection-text:/g) ?? []).length, 11)
+})

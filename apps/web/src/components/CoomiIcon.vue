@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 细描线图标集（20×20，1.7 线宽，圆头圆角）。
- * 全部走 currentColor，颜色由外层决定；DeepSeek 那套图标的骨感就来自统一线宽。
+ * 全部走 currentColor，颜色由外层决定；统一线宽保持清爽通透的骨感。
  */
 const PATHS: Record<string, string> = {
   // ── 外壳 ──
@@ -14,6 +14,8 @@ const PATHS: Record<string, string> = {
   chevronRight: 'M8 5l5 5-5 5',
   chevronLeft: 'M12 5l-5 5 5 5',
   chevronDown: 'M5 8l5 5 5-5',
+  chevronUp: 'M5 12l5-5 5 5',
+  moreVertical: 'M10 5h.01M10 10h.01M10 15h.01',
   more: 'M5 10h.01M10 10h.01M15 10h.01',
   pin: 'M10 3v5.5M6.4 8.5h7.2l1.1 2.6H5.3L6.4 8.5ZM10 11.1V17',
   trash: 'M4 6h12M8 6V4.4h4V6M6.6 6l.7 10h5.4l.7-10M9 8.6v4.8M11 8.6v4.8',
@@ -67,12 +69,20 @@ const PATHS: Record<string, string> = {
   wrench: 'M12.6 3.6a3.6 3.6 0 0 0-4.7 4.7L3.6 12.5 4 16.4l3.9.4 4.2-4.3a3.6 3.6 0 0 0 4.7-4.7l-2.2 2.2-2.2-2.2 2.2-2.2Z',
   arrowLeft: 'M16 10H4M8.4 5.6 4 10l4.4 4.4',
   eye: 'M3 10s2.4-4.6 7-4.6 7 4.6 7 4.6-2.4 4.6-7 4.6S3 10 3 10ZM10 11.6a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2Z',
-    branch: 'M8 4a2 2 0 1 0-2 2 3 3 0 0 0 3 3h2a2 2 0 0 1 2 2v1.3a2 2 0 1 0 2 0V11a4 4 0 0 0-4-4H9a1 1 0 0 1-1-1V4ZM8 16a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
+  branch: 'M8 4a2 2 0 1 0-2 2 3 3 0 0 0 3 3h2a2 2 0 0 1 2 2v1.3a2 2 0 1 0 2 0V11a4 4 0 0 0-4-4H9a1 1 0 0 1-1-1V4ZM8 16a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
   scissors: 'M6.5 6.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM6.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM4.6 6.6l10.8 8.8M15.4 4.6 4.6 13.4',
   link: 'M8.4 12.6 12.6 8.4M6.6 13.4 4.8 15.2a3.4 3.4 0 0 0 4.8 4.8l2.4-2.4a3.4 3.4 0 0 0-1.4-5.6M13.4 6.6l1.8-1.8a3.4 3.4 0 0 1 4.8 4.8l-2.4 2.4a3.4 3.4 0 0 1-4.8 0',
   paste: 'M8 7V5.4A1.4 1.4 0 0 1 9.4 4h6.2A1.4 1.4 0 0 1 17 5.4v6.2A1.4 1.4 0 0 1 15.6 13H14M3 8.4A1.4 1.4 0 0 1 4.4 7h6.2A1.4 1.4 0 0 1 12 8.4v6.2a1.4 1.4 0 0 1-1.4 1.4H4.4A1.4 1.4 0 0 1 3 14.6V8.4Z',
-    import: 'M10 3v10M5.6 7.6 10 12l4.4-4.4M4 14v2.6A1.4 1.4 0 0 0 5.4 18h9.2a1.4 1.4 0 0 0 1.4-1.4V14',
-    download: 'M10 3v10M5.6 11.6 10 16l4.4-4.4M4 17h12',
+  import: 'M10 3v10M5.6 7.6 10 12l4.4-4.4M4 14v2.6A1.4 1.4 0 0 0 5.4 18h9.2a1.4 1.4 0 0 0 1.4-1.4V14',
+  download: 'M10 3v10M5.6 11.6 10 16l4.4-4.4M4 17h12',
+  floatingWindow: 'M3.4 4.8A1.4 1.4 0 0 1 4.8 3.4h10.4a1.4 1.4 0 0 1 1.4 1.4v10.4a1.4 1.4 0 0 1-1.4 1.4H4.8a1.4 1.4 0 0 1-1.4-1.4V4.8ZM10.4 10h4.2v4.2h-4.2V10Z',
+  cursor: 'M5.2 3.8 15.2 9.4l-4.5 1.3-1.3 4.5-4.2-11.4ZM10.8 10.8l4.4 4.4',
+  scan: 'M3.8 7V5a1.2 1.2 0 0 1 1.2-1.2h2M13 3.8h2A1.2 1.2 0 0 1 16.2 5v2M16.2 13v2a1.2 1.2 0 0 1-1.2 1.2h-2M7 16.2H5A1.2 1.2 0 0 1 3.8 15v-2M5.2 10h9.6',
+  volume: 'M3.6 8.2h2.8l3.6-3v9.6l-3.6-3H3.6V8.2ZM13 7.6a3.4 3.4 0 0 1 0 4.8M15.2 5.6a6 6 0 0 1 0 8.8',
+  loop: 'M4.4 8.2A5.8 5.8 0 0 1 14.8 6l1.2 1.4M16 4.4v3h-3M15.6 11.8A5.8 5.8 0 0 1 5.2 14L4 12.6M4 15.6v-3h3',
+  expand: 'M3.8 8V3.8H8M12 3.8h4.2V8M16.2 12v4.2H12M8 16.2H3.8V12',
+  minimize: 'M8 3.8V8H3.8M16.2 8H12V3.8M12 16.2V12h4.2M3.8 12H8v4.2',
+  compress: 'M4 10h12M10 3.5v4.3M7.8 5.8 10 8l2.2-2.2M10 16.5v-4.3M7.8 14.2 10 12l2.2 2.2',
 }
 
 const props = withDefaults(defineProps<{ name: keyof typeof PATHS | string; size?: number }>(), { size: 20 })
@@ -92,7 +102,7 @@ const d = () => PATHS[props.name] ?? PATHS.wrench
       :d="d()"
       :fill="name === 'stop' ? 'currentColor' : 'none'"
       :stroke="name === 'stop' ? 'none' : 'currentColor'"
-      :stroke-width="name === 'more' ? 2.4 : 1.7"
+      :stroke-width="name === 'more' || name === 'moreVertical' ? 2.4 : 1.7"
       stroke-linecap="round"
       stroke-linejoin="round"
     />

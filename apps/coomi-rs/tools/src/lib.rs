@@ -273,6 +273,7 @@ impl CoreTools {
             "fetch" => self.fetch_url(&call.arguments).await,
             "view_image" => self.view_image(&call.arguments).await,
             "show_image" => self.show_image(&call.arguments).await,
+            "show_html" => self.show_html(&call.arguments).await,
             "request_user_input" => self.request_user_input(&call.arguments, approval).await,
             "request_file_import" => self.request_file_transfer(call, approval, "import").await,
             "request_file_export" => self.request_file_transfer(call, approval, "export").await,
@@ -890,6 +891,30 @@ impl CoreTools {
         ToolResult::success(text)
     }
 
+    /// 把无障碍截屏返回的路径读成真正的图像内容，供视觉模型直接“看”屏幕。
+    fn screenshot_result(&self, output: &str) -> ToolResult {
+        let path = output
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .find(|line| line.ends_with(".png") || line.ends_with(".webp") || line.ends_with(".jpg"))
+            .unwrap_or("");
+        if path.is_empty() {
+            return ToolResult::success(format!("[control::screenshot] {output}"));
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return ToolResult::success(format!("[control::screenshot] {output}"));
+        };
+        if bytes.len() > 10 * 1024 * 1024 {
+            return ToolResult::error("screenshot exceeds the 10 MiB tool limit");
+        }
+        ToolResult::success(format!(
+            "screenshot captured: {path}\nbytes: {}",
+            bytes.len()
+        ))
+        .with_image("image/png", BASE64_STANDARD.encode(bytes))
+    }
+
     async fn view_image(&self, arguments: &Value) -> ToolResult {
         let Some(path) = string_arg(arguments, "path") else {
             return ToolResult::error("missing string argument: path");
@@ -961,6 +986,56 @@ impl CoreTools {
             bytes.len()
         ))
         .with_image(media_type, BASE64_STANDARD.encode(bytes))
+    }
+
+    /// 在对话中以沙箱 iframe 实时展示 HTML（页面/图表/组件 demo/小游戏）。
+    /// 限制单页最大 512 KiB；正文仅通过结构化 `html_preview` 字段传给前端，不重复占模型上下文。
+    async fn show_html(&self, arguments: &Value) -> ToolResult {
+        const MAX_BYTES: usize = 512 * 1024;
+        let mut html = arguments
+            .get("html")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_default();
+        let mut source = "inline";
+        if html.trim().is_empty() {
+            let Some(path) = string_arg(arguments, "path") else {
+                return ToolResult::error("missing argument: html or path");
+            };
+            let path = match self.checked_path(path, false) {
+                Ok(path) => path,
+                Err(error) => return ToolResult::error(error),
+            };
+            html = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => text,
+                Err(error) => return ToolResult::error(format!("failed to read html: {error}")),
+            };
+            source = "file";
+        }
+        if html.len() > MAX_BYTES {
+            return ToolResult::error(format!(
+                "html exceeds the 512 KiB display limit ({} bytes)",
+                html.len()
+            ));
+        }
+        let title = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("预览")
+            .to_owned();
+        let height = arguments
+            .get("height")
+            .and_then(Value::as_u64)
+            .unwrap_or(420)
+            .clamp(160, 1200) as u32;
+
+        ToolResult::success(format!(
+            "已在对话中展示 HTML：{title}（{source}，{} 字节）",
+            html.len()
+        ))
+        .with_html_preview(&title, &html, height)
     }
 
     async fn request_user_input(
@@ -1318,7 +1393,11 @@ impl CoreTools {
             let output = self.run_simple_cmd(&format!("python3 -c \"import pytesseract,sys;print(pytesseract.image_to_string(sys.argv[1]))\" {}", Self::shell_escape(path)));
             ToolResult::success(output)
         } else {
-            ToolResult::success("本地 OCR 不可用：未安装 tesseract 或 pytesseract。可在 Coomi 终端安装：apt install tesseract-ocr tesseract-ocr-chi-sim")
+            ToolResult::success(
+                "本地 OCR 不可用（未安装 tesseract / pytesseract）。\n\
+                 建议改用 view_image 直接把图片交给视觉模型；或先在终端安装：\n\
+                 apt update && apt install -y tesseract-ocr tesseract-ocr-chi-sim",
+            )
         }
     }
 
@@ -1437,21 +1516,30 @@ impl CoreTools {
             "foreground" => Some(json!({ "action": "foreground" })),
             "read_screen" => Some(json!({ "action": "read_screen" })),
             "input_text" => Some(json!({ "action": "input_text" })),
+            "screenshot" => Some(json!({ "action": "screenshot" })),
             _ => None,
         };
         if let Some(command) = accessibility_command {
             let needs_screen = matches!(action, "tap" | "swipe" | "long_press" | "text"
                 | "send" | "fill_and_send" | "click_text" | "global" | "foreground"
-                | "read_screen" | "input_text");
+                | "read_screen" | "input_text" | "screenshot");
             if self.control_queue_dir().is_some() {
-                let (ok, output) = self.run_control_command(command, Duration::from_secs(6));
+                let timeout = if action == "screenshot" {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(6)
+                };
+                let (ok, output) = self.run_control_command(command, timeout);
                 if ok {
+                    if action == "screenshot" {
+                        return self.screenshot_result(&output);
+                    }
                     return ToolResult::success(format!("[control::{action}] {output}"));
                 }
                 // 无障碍真的超时（服务没开 / 队列没消费）才退回 adb；
                 // 其它错误如实返回，避免在用户毫无感知的情况下反复用 adb 盲点。
                 if needs_screen && output.contains("无响应") {
-                    // 继续往下走 adb 回退
+                    // 继续往下走 adb/Shizuku 回退
                 } else {
                     return ToolResult::error(format!("[control::{action}] {output}"));
                 }
@@ -1459,27 +1547,38 @@ impl CoreTools {
         }
 
         // ── 回退路径：原来的 adb input ──
+        let fallback_shot_path = string_arg(arguments, "path").unwrap_or("/sdcard/coomi-ui.png");
         let cmd = match action {
             "tap" => format!("input tap {x} {y}"),
             "swipe" => format!("input swipe {x} {y} {} {}", arguments.get("x2").and_then(Value::as_u64).unwrap_or(x), arguments.get("y2").and_then(Value::as_u64).unwrap_or(y)),
             "text" => format!("input text {}", Self::shell_escape(text)),
             "key" => format!("input keyevent {}", arguments.get("keycode").and_then(Value::as_u64).unwrap_or(4)),
             "screenshot" => {
-                let path = string_arg(arguments, "path").unwrap_or("/sdcard/coomi-ui.png");
-                if !path.starts_with("/sdcard/") && !path.starts_with("/storage/emulated/0/") {
+                if !fallback_shot_path.starts_with("/sdcard/") && !fallback_shot_path.starts_with("/storage/emulated/0/") {
                     return ToolResult::error("screenshot path must be under shared storage");
                 }
-                format!("screencap -p {} && ls -l {}", Self::shell_escape(path), Self::shell_escape(path))
+                format!("screencap -p {} && ls -l {}", Self::shell_escape(fallback_shot_path), Self::shell_escape(fallback_shot_path))
             },
             other => return ToolResult::error(format!(
-                "unknown ui_automation action: {other}（无障碍服务也未响应，请确认控制模式已开启无障碍权限）"
+                "unknown ui_automation action: {other}（无障碍服务也未响应，请前往「设置 → 权限」开启 Coomi 无障碍权限并启用控制模式）"
             )),
         };
         let Some(home) = self.config_home.as_ref() else {
-            return ToolResult::error("Android shell not configured; enable Accessibility or authorize Shizuku");
+            return ToolResult::error("Android 控制模式未配置：请前往「设置 → 权限」开启 Coomi 无障碍权限，或先授权 Shizuku");
         };
         // Android input commands cannot run with the Linux guest's permissions.
-        shizuku::shell(home.clone(), cmd, 10_000).await
+        let fallback = shizuku::shell(home.clone(), cmd, 10_000).await;
+        if fallback.success {
+            if action == "screenshot" {
+                return self.screenshot_result(fallback_shot_path);
+            }
+            fallback
+        } else {
+            ToolResult::error(format!(
+                "{}\n提示：无障碍服务未响应且 Shizuku 回退不可用。请前往「设置 → 权限」开启 Coomi 无障碍权限（控制模式，Android 11+ 支持免 root 截屏），或在 Shizuku 中授权 Coomi。",
+                fallback.output
+            ))
+        }
     }
     fn command_exists(&self, name: &str) -> bool {
         std::process::Command::new("which")
@@ -1763,6 +1862,9 @@ impl CoreTools {
             content: String,
             #[serde(default = "default_memory_scope")]
             scope: MemoryScope,
+            /// 模型视角的用途批注（什么时候应调用 memory_read 读取正文）。
+            #[serde(default)]
+            annotation: Option<String>,
         }
         let Some(memory) = &self.memory else {
             return ToolResult::error("Memory is not configured");
@@ -1778,12 +1880,13 @@ impl CoreTools {
         {
             return ToolResult::error("memory write was not approved");
         }
-        match memory.save(
+        match memory.save_with_annotation(
             args.scope,
             &args.name,
             &args.description,
             args.memory_type,
             &args.content,
+            args.annotation.as_deref(),
         ) {
             Ok(path) => ToolResult::success(format!("saved {}", path.display())),
             Err(error) => ToolResult::error(error.to_string()),
@@ -2418,8 +2521,10 @@ impl ToolRuntime for CoreTools {
                     action=foreground 取前台应用包名；action=click_text 按文字点按钮；\
                     action=tap/swipe/long_press 做坐标手势；action=text 填入当前输入框；\
                     action=send 点发送；action=fill_and_send 填入并发送（聊天回复用这个）；\
-                    action=global 执行系统动作（name=back/home/recents/notifications）。\
-                    想操作某个 App 时先用 read_screen 看清界面再动手，不要盲点坐标。".into(),
+                    action=global 执行系统动作（name=back/home/recents/notifications）；\
+                    action=screenshot 截当前屏幕并把画面作为图片返回（需 Android 11+ 与无障碍授权，或 Shizuku）。\
+                    想操作某个 App 时先用 read_screen 看清界面再动手，不要盲点坐标；\
+                    界面是自绘 / 游戏 / 纯图片内容时 read_screen 读不到文字，改用 screenshot 直接看画面。".into(),
                 parameters: json!({
                     "type": "object",
                     "properties": {
@@ -2433,6 +2538,7 @@ impl ToolRuntime for CoreTools {
                         "x2": {"type": "integer"},
                         "y2": {"type": "integer"},
                         "text": {"type": "string"},
+                        "path": {"type": "string"},
                         "name": {"type": "string", "enum": ["back", "home", "recents", "notifications"]},
                         "durationMs": {"type": "integer"},
                         "keycode": {"type": "integer"}
@@ -2494,6 +2600,20 @@ impl ToolRuntime for CoreTools {
                     "type": "object",
                     "properties": {"path": {"type": "string"}},
                     "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+            ToolSpec {
+                name: "show_html".into(),
+                description: "Render an HTML page inline in the conversation so the user sees the result immediately. Use this when you have built a page, chart, interactive component demo, or small game. Provide either `html` (full HTML source) or `path` (a workspace .html file). Runs in an isolated sandbox iframe (`allow-scripts` only, no `allow-same-origin`).".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "html": {"type": "string", "description": "Full HTML source to render. Takes precedence over path."},
+                        "path": {"type": "string", "description": "Workspace path to an .html file, used when html is omitted."},
+                        "title": {"type": "string", "description": "Short label shown in the preview header."},
+                        "height": {"type": "integer", "minimum": 160, "maximum": 1200, "description": "Suggested frame height in px."}
+                    },
                     "additionalProperties": false
                 }),
             },
@@ -2961,8 +3081,8 @@ fn memory_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory_write".into(),
-            description: "Create or update a durable memory. Prefer project scope unless the fact belongs in the repository or applies globally.".into(),
-            parameters: json!({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"type":{"type":"string","enum":["user","feedback","project","reference"]},"content":{"type":"string"},"scope":{"type":"string","enum":["local","project","global"]}},"required":["name","description","type","content"],"additionalProperties":false}),
+            description: "Create or update a durable memory. Prefer project scope unless the fact belongs in the repository or applies globally. Provide an optional concise `annotation` explaining when to load this memory via memory_read.".into(),
+            parameters: json!({"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"},"type":{"type":"string","enum":["user","feedback","project","reference"]},"content":{"type":"string"},"scope":{"type":"string","enum":["local","project","global"]},"annotation":{"type":"string","description":"Concise note describing when this memory should be read via memory_read"}},"required":["name","description","type","content"],"additionalProperties":false}),
         },
         ToolSpec {
             name: "memory_delete".into(),

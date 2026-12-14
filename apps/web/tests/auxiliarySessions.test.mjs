@@ -14,7 +14,7 @@ test('auxiliary sockets, model selection, timeline and active main session stay 
     '@/bridge/http': `export const remote = []; export async function authedFetch(url) { return { ok: true, json: async () => url === '/api/sessions' ? { sessions: remote } : { messages: [] } } } export async function apiGet() { return {} } export async function apiSend(url) { const parent = url.split('/')[3]; const id = crypto.randomUUID(); const now = new Date().toISOString(); if (!remote.some(s => s.id === parent)) remote.push({ id: parent, title: '主会话', updated_at: now, created_at: now }); remote.push({ id, parent_session_id: parent, title: '辅助对话', provider_id: 'main-provider', model: 'main-model', updated_at: now, created_at: now }); return { id } }`,
     '@/bridge/demoMode': `export const isDemoMode = () => false`,
     '@/bridge/life': `export const GLOBAL_SESSION_ID = 'global'; export const isGlobalSession = id => id === GLOBAL_SESSION_ID`,
-    '@/bridge/feedback': `export const reportErrorToNative = () => {}; export const sendFeedbackViaBridge = async () => ({})`,
+    '@/bridge/feedback': `export const reportErrorToNative = () => {}`,
     '@/bridge/tts': `export const speak = () => {}`,
     '@/router': `export const router = { push() {} }`,
     './config': `export const config = { permissionMode: 'ask', currentProviderId: 'main-provider', currentModel: 'main-model', reasoningEffort: 'medium', maxToolRounds: 192, async syncStartupPermission() {}, validateAndSelectModel() { throw Error('must not mutate global model') } }; export const useConfigStore = () => config`,

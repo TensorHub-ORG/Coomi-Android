@@ -1,7 +1,6 @@
 package com.termux.app;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.Configuration;
 import android.net.Uri;
@@ -20,8 +19,6 @@ import app.coomi.CoomiEngineMonitor;
 import app.coomi.CoomiTheme;
 import com.termux.R;
 
-import org.json.JSONObject;
-
 /** Fullscreen host; the session, not this Activity, owns the chat WebView. */
 public class CoomiActivity extends Activity {
     public static final String EXTRA_ROUTE = "coomi.route";
@@ -34,9 +31,8 @@ public class CoomiActivity extends Activity {
     private boolean mWaitingForPermission;
     private boolean mOpeningFloating;
     private boolean mRestoreHomeSettingsAfterQuickCommands;
-    /** 启动失败页「一键反馈」（引擎启动失败场景的显式反馈入口）。 */
+    /** 启动失败页手动触发报错上报询问对话框。 */
     private Button mSplashFeedbackButton;
-    private boolean mSplashFeedbackSubmitted;
 
     @Override protected void onCreate(Bundle state) {
         CoomiTheme.applyWebTheme(this);
@@ -65,10 +61,9 @@ public class CoomiActivity extends Activity {
         findViewById(R.id.coomi_splash).setVisibility(loaded ? View.GONE : View.VISIBLE);
         findViewById(R.id.coomi_splash_spinner).setVisibility(failed ? View.GONE : View.VISIBLE);
         findViewById(R.id.btn_coomi_retry).setVisibility(failed ? View.VISIBLE : View.GONE);
-        // 失败终态同时给出「一键反馈」入口；其余状态一律隐藏。
+        // 失败终态同时提供手动弹出「上报错误」询问窗口的入口；其余状态一律隐藏。
         mSplashFeedbackButton.setVisibility(failed ? View.VISIBLE : View.GONE);
         mSplashFeedbackButton.setEnabled(true);
-        mSplashFeedbackSubmitted = false;
         findViewById(R.id.coomi_loading_detail).setVisibility(View.GONE);
         TextView text = findViewById(R.id.coomi_loading_text);
         if (message != null) text.setText(message);
@@ -77,56 +72,17 @@ public class CoomiActivity extends Activity {
             : (failed ? R.color.coomi_danger : R.color.coomi_text_2)));
     }
 
-    /** 启动失败页「一键反馈」：采集引擎日志与环境快照立即上传（带 Outbox 兜底）。 */
+    /** 启动失败页点击上报按钮：同样弹出显式询问窗口，用户确认后单次上报。 */
     private void submitSplashFeedback() {
-        if (mSplashFeedbackSubmitted) return;
-        mSplashFeedbackSubmitted = true;
-        mSplashFeedbackButton.setEnabled(false);
-        new Thread(() -> {
-            JSONObject payload = app.coomi.FeedbackManager.basePayload("startup_failure");
-            try {
-                TextView loadingText = findViewById(R.id.coomi_loading_text);
-                JSONObject error = new JSONObject();
-                error.put("title", "引擎启动失败（用户手动反馈）");
-                error.put("message", loadingText != null ? loadingText.getText().toString() : "引擎启动失败");
-                payload.put("error", error);
-            } catch (Exception ignored) {}
-            String result = app.coomi.FeedbackManager.submit(this, payload);
-            boolean ok = false;
-            try { ok = new JSONObject(result).optBoolean("ok", false); } catch (Exception ignored) {}
-            final boolean submitted = ok;
-            runOnUiThread(() -> Toast.makeText(this, submitted
-                ? R.string.coomi_feedback_sent : R.string.coomi_feedback_failed, Toast.LENGTH_SHORT).show());
-        }, "coomi-feedback-splash").start();
+        TextView loadingText = findViewById(R.id.coomi_loading_text);
+        String detail = loadingText != null ? loadingText.getText().toString() : "引擎启动失败";
+        app.coomi.FeedbackManager.promptErrorReport(
+            this, "startup_failure", "引擎启动失败", detail, false, true);
     }
 
-    /** 桥接 reportError：原生「检测到异常」对话框，用户一键授权后立即采集上传。 */
+    /** 桥接 reportError：统一委托给全局显式询问报错弹窗。 */
     public void showReportErrorDialog(String type, String title, String detail) {
-        if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this)
-            .setTitle("检测到异常")
-            .setMessage((title == null || title.isEmpty() ? "运行过程中出现异常" : title)
-                + "\n\n一键反馈会上传报错信息、设备与环境诊断，帮助定位问题。")
-            .setPositiveButton("一键反馈", (dialog, which) -> new Thread(() -> {
-                JSONObject payload = app.coomi.FeedbackManager.basePayload(
-                    type == null || type.isEmpty() ? "runtime_error" : type);
-                try {
-                    JSONObject error = new JSONObject();
-                    error.put("title", title == null ? "" : title);
-                    error.put("message", title == null ? "" : title);
-                    error.put("detail", detail == null ? "" : detail);
-                    payload.put("error", error);
-                } catch (Exception ignored) {}
-                String result = app.coomi.FeedbackManager.submit(this, payload);
-                boolean ok = false;
-                try { ok = new JSONObject(result).optBoolean("ok", false); } catch (Exception ignored) {}
-                final boolean submitted = ok;
-                runOnUiThread(() -> Toast.makeText(this,
-                    submitted ? R.string.coomi_feedback_sent : R.string.coomi_feedback_failed,
-                    Toast.LENGTH_SHORT).show());
-            }, "coomi-feedback-report").start())
-            .setNegativeButton("暂不", null)
-            .show();
+        app.coomi.FeedbackManager.promptErrorReport(this, type, title, detail, false, false);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -137,17 +93,9 @@ public class CoomiActivity extends Activity {
         attachSession();
     }
 
-    /** Return from the Web quick-command editor without losing the native settings stack. */
+    /** Return from the Web quick-command editor back to settings/chat. */
     public void closeQuickCommandsEditor() {
-        if (mRestoreHomeSettingsAfterQuickCommands) {
-            mRestoreHomeSettingsAfterQuickCommands = false;
-            mSession.navigateToRoot();
-            startActivities(new Intent[] {
-                new Intent(this, app.coomi.CoomiDashboardActivity.class),
-                new Intent(this, app.coomi.CoomiHomeSettingActivity.class),
-            });
-            return;
-        }
+        mRestoreHomeSettingsAfterQuickCommands = false;
         finish();
         overridePendingTransition(
             R.anim.coomi_activity_close_enter, R.anim.coomi_activity_close_exit);

@@ -297,17 +297,27 @@ function defineSessionStore(storeId: string, auxiliary = false) {
     const before = timeline.value.length
     switch (ev.event_type) {
       case 'assistant_message': {
-        if (ev.reasoning) {
+        const reasoning = ev.reasoning && ev.reasoning.trim() ? ev.reasoning : ''
+        if (reasoning) {
           const existing = timeline.value.find(item => item.kind === 'reasoning' && item.mid === ev.message_id)
             ?? [...timeline.value].reverse().find(item => item.kind === 'reasoning' && !item.mid)
-          if (existing?.kind === 'reasoning') { existing.mid = ev.message_id; existing.content = ev.reasoning; existing.streaming = false; existing.state = ev.reasoning_state }
-          else timeline.value.push({ kind: 'reasoning', id: nextId(), mid: ev.message_id, content: ev.reasoning, streaming: false, state: ev.reasoning_state, expanded: false })
+          if (existing?.kind === 'reasoning') { existing.mid = ev.message_id; existing.content = reasoning; existing.streaming = false; existing.state = ev.reasoning_state }
+          else timeline.value.push({ kind: 'reasoning', id: nextId(), mid: ev.message_id, content: reasoning, streaming: false, state: ev.reasoning_state, expanded: false })
         }
-        if (!ev.content) break
+        const finalContent = ev.content && ev.content.trim() ? ev.content : ''
         let item = timeline.value.find((item): item is AssistantMessage => item.kind === 'assistant' && item.mid === ev.message_id)
         if (!item) item = [...timeline.value].reverse().find((item): item is AssistantMessage => item.kind === 'assistant' && !item.mid)
-        if (item) { item.mid = ev.message_id; item.content = ev.content }
-        else timeline.value.push({ kind: 'assistant', id: nextId(), mid: ev.message_id, content: ev.content, streaming: false })
+        if (!finalContent) {
+          if (item && !item.mid) {
+            const idx = timeline.value.indexOf(item)
+            if (idx !== -1) timeline.value.splice(idx, 1)
+            if (currentAssistant === item) currentAssistant = null
+          }
+          endAssistantStream()
+          break
+        }
+        if (item) { item.mid = ev.message_id; item.content = finalContent; item.streaming = false }
+        else timeline.value.push({ kind: 'assistant', id: nextId(), mid: ev.message_id, content: finalContent, streaming: false })
         endAssistantStream()
         break
       }
@@ -324,9 +334,20 @@ function defineSessionStore(storeId: string, auxiliary = false) {
         break
       }
       // 兜底：turn_end 之后又开始吐字（引擎续了一轮），状态得跟着回到忙。
-      case 'text_chunk': finishReasoning(); connection.setRetry(null); if (runState.value === 'idle') runState.value = 'thinking'; appendAssistant(ev.content); pushControlStatus('正在输出'); break
+      // 空串与首片纯空白（例如推理/工具调用帧携带的 "content": "" 或前导 "\n\n"）
+      // 绝不打断思考、不创建空白气泡。
+      case 'text_chunk':
+        if (!ev.content) break
+        if (!currentAssistant && ev.content.trim() === '') break
+        finishReasoning()
+        connection.setRetry(null)
+        if (runState.value === 'idle') runState.value = 'thinking'
+        appendAssistant(ev.content)
+        pushControlStatus('正在输出')
+        break
       case 'reasoning_end': finishReasoning(); break
       case 'reasoning_chunk':
+        if (!ev.content) break
         if (runState.value === 'idle') runState.value = 'thinking'
         appendReasoning(ev.content)
         // 控制模式：思考片段同步到桌面悬浮层。用户此时多半已经切到目标 App，
@@ -345,30 +366,52 @@ function defineSessionStore(storeId: string, auxiliary = false) {
       case 'tool_start':
         connection.setRetry(null)
         endAssistantStream()
-        timeline.value.push({ kind: 'tool', callId: ev.call_id, toolName: ev.tool_name, arguments: ev.arguments, status: 'starting', expanded: ev.tool_name === 'show_image' })
+        if (!patchTool(ev.call_id, c => {
+          c.status = 'starting'
+          if (ev.tool_name) c.toolName = ev.tool_name
+          if (ev.arguments) c.arguments = ev.arguments
+        })) {
+          timeline.value.push({ kind: 'tool', callId: ev.call_id, toolName: ev.tool_name, arguments: ev.arguments, status: 'starting', expanded: ev.tool_name === 'show_image' })
+        }
         flushFloatReasoning()
         pushControlStatus(`正在调用 ${ev.tool_name}`)
         // summarizeArguments 返回的是结构化的摘要对象，转发给悬浮层要转成一行文字
         pushTrace(`调用工具 ${ev.tool_name}`, describeFloatArguments(ev.arguments))
-        turnToolTrace.push({
-          callId: ev.call_id,
-          sequence: turnToolTrace.length + 1,
-          tool: sanitizeToolName(ev.tool_name),
-          argumentShape: summarizeArguments(ev.arguments),
-          status: 'running',
-        })
+        if (!turnToolTrace.some(item => item.callId === ev.call_id)) {
+          turnToolTrace.push({
+            callId: ev.call_id,
+            sequence: turnToolTrace.length + 1,
+            tool: sanitizeToolName(ev.tool_name),
+            argumentShape: summarizeArguments(ev.arguments),
+            status: 'running',
+          })
+        }
         runState.value = 'executing'
         break
       case 'tool_running': patchTool(ev.call_id, c => c.status = 'running'); runState.value = 'executing'; break
       case 'tool_done':
-        patchTool(ev.call_id, c => {
+        if (!patchTool(ev.call_id, c => {
           c.status = ev.is_error ? 'error' : 'success'
           c.elapsed = ev.elapsed
           c.resultPreview = ev.result_preview
           c.isError = ev.is_error
           // 工具产生的图片：瀑布流渲染（历史恢复时由 messages.images 补回）
           if (Array.isArray(ev.images) && ev.images.length > 0) c.images = ev.images
-        })
+          if (ev.html_preview && ev.html_preview.html) c.htmlPreview = ev.html_preview
+        })) {
+          timeline.value.push({
+            kind: 'tool',
+            callId: ev.call_id,
+            toolName: ev.tool_name,
+            arguments: {},
+            status: ev.is_error ? 'error' : 'success',
+            elapsed: ev.elapsed,
+            resultPreview: ev.result_preview,
+            isError: ev.is_error,
+            images: Array.isArray(ev.images) && ev.images.length > 0 ? ev.images : undefined,
+            htmlPreview: ev.html_preview && ev.html_preview.html ? ev.html_preview : undefined,
+          })
+        }
         // 控制模式：工具结果也送到悬浮层。用户切到目标 App 后，这是唯一能看到
         // 「它刚才做的事成没成」的地方。
         pushTrace(
@@ -493,7 +536,7 @@ function defineSessionStore(storeId: string, auxiliary = false) {
       case 'configuration_required': endAssistantStream(); runState.value = 'idle'; pushNotice('warn', ev.message); if (!auxiliary && !replaying) void router.push(ev.route); break
       case 'agent_cancelled': endAssistantStream(); cancelRunningTools(); pushNotice('warn', '已停止本轮执行'); break
       case 'bg_task_detached': pushNotice('info', `↪ 已转入后台任务 #${ev.task_id}（${ev.tool_name}）`); break
-      case 'bg_task_completed': pushNotice(ev.is_error ? 'error' : 'success', `${ev.is_error ? '✕' : '✓'} 后台任务 #${ev.task_id} ${ev.is_error ? '失败' : '完成'}`); break
+      case 'bg_task_completed': pushNotice(ev.is_error ? 'error' : 'success', `后台任务 #${ev.task_id} ${ev.is_error ? '失败' : '完成'}`); break
       case 'loop_progress':
         loop.value = { active: ev.status !== 'done', currentStep: ev.current_step, totalSteps: ev.total_steps, status: ev.status, currentDescription: loop.value.currentDescription }
         break
@@ -634,11 +677,21 @@ function defineSessionStore(storeId: string, auxiliary = false) {
     if (changed) persistSoon()
   }
 
+  function imagePaths(attachments?: ChatAttachment[]): string[] | undefined {
+    if (!attachments?.length) return undefined
+    const paths = attachments
+      .map(item => item.path?.trim() ?? '')
+      .filter(p => /\.(png|jpe?g|gif|webp)$/i.test(p))
+      .slice(0, 6)
+    return paths.length > 0 ? paths : undefined
+  }
+
   function sendMessage(text: string, displayText?: string, morph = false, attachments?: ChatAttachment[]): string | null {
     if (restoring.value) return null
     const trimmed = buildAttachmentRequest(text, attachments ?? [])
     const visible = displayText?.trim() ?? text.trim()
     if (!trimmed) return null
+    const images = imagePaths(attachments)
     // 编辑覆盖模式：截断目标轮次（与引擎 edit_turn 行为一致），以新文本重新执行。
     const edit = pendingEdit.value
     if (edit) {
@@ -664,7 +717,7 @@ function defineSessionStore(storeId: string, auxiliary = false) {
     if (isBusy.value) {
       const id = nextId()
       timeline.value.push({ kind: 'user', id, mid: '', content: visible, attachments, morphing: morph })
-      transport.value?.send({ command: 'jump_in', text: trimmed })
+      transport.value?.send({ command: 'jump_in', text: trimmed, images })
       persistSoon()
       return id
     }
@@ -672,8 +725,8 @@ function defineSessionStore(storeId: string, auxiliary = false) {
     const id = nextId()
     timeline.value.push({ kind: 'user', id, mid: '', content: visible, attachments, morphing: morph })
     runState.value = 'thinking'
-    // 直接发送；如遇 3007 需验证码，引擎发 captcha_required 事件，前端跳转验证页处理
-    transport.value?.send({ command: 'send_message', text: trimmed })
+    // 直接发送；并把图片附件路径一并发给引擎以构造多模态请求
+    transport.value?.send({ command: 'send_message', text: trimmed, images })
     persistSoon()
     return id
   }
@@ -881,8 +934,8 @@ function defineSessionStore(storeId: string, auxiliary = false) {
         const parsed = parseAttachmentRequest(m.content)
         items.push({ kind: 'user', id: nextId(), mid: m.id ?? '', content: parsed.text, attachments: parsed.attachments })
       } else if (m.role === 'assistant') {
-        if (m.reasoning) items.push({ kind: 'reasoning', id: `reasoning:${m.id || nextId()}`, mid: m.id, content: m.reasoning, expanded: false, streaming: false, state: m.reasoning_state })
-        if (m.content) items.push({ kind: 'assistant', id: nextId(), mid: m.id ?? '', content: m.content, streaming: false, life: m.life_proactive === true })
+        if (m.reasoning?.trim()) items.push({ kind: 'reasoning', id: `reasoning:${m.id || nextId()}`, mid: m.id, content: m.reasoning, expanded: false, streaming: false, state: m.reasoning_state })
+        if (m.content?.trim()) items.push({ kind: 'assistant', id: nextId(), mid: m.id ?? '', content: m.content, streaming: false, life: m.life_proactive === true })
         for (const tc of m.tool_calls ?? []) {
           items.push({
             kind: 'tool', callId: tc.id, toolName: tc.name,
@@ -1055,11 +1108,33 @@ function defineSessionStore(storeId: string, auxiliary = false) {
     }
     currentAssistant.content += content
   }
-  function endAssistantStream() { finishReasoning(); if (currentAssistant) { currentAssistant.streaming = false; currentAssistant = null } }
+  function endAssistantStream() {
+    finishReasoning()
+    if (currentAssistant) {
+      if (!currentAssistant.mid && currentAssistant.content.trim() === '') {
+        const idx = timeline.value.indexOf(currentAssistant)
+        if (idx !== -1) timeline.value.splice(idx, 1)
+      } else {
+        currentAssistant.streaming = false
+      }
+      currentAssistant = null
+    }
+  }
   function appendReasoning(content: string) {
+    if (!content) return
+    if (currentAssistant && !currentAssistant.mid && currentAssistant.content.trim() === '') {
+      const idx = timeline.value.indexOf(currentAssistant)
+      if (idx !== -1) timeline.value.splice(idx, 1)
+      currentAssistant = null
+    }
     const last = timeline.value[timeline.value.length - 1]
-    if (last && last.kind === 'reasoning') { (last as ReasoningBlock).content += content }
-    else { timeline.value.push({ kind: 'reasoning', id: nextId(), content, expanded: false, streaming: true }) }
+    if (last && last.kind === 'reasoning' && !last.mid) {
+      ;(last as ReasoningBlock).content += content
+      ;(last as ReasoningBlock).streaming = true
+    } else {
+      if (content.trim() === '') return
+      timeline.value.push({ kind: 'reasoning', id: nextId(), content, expanded: false, streaming: true })
+    }
   }
   function finishReasoning() {
     for (const item of timeline.value) if (item.kind === 'reasoning' && item.streaming) item.streaming = false

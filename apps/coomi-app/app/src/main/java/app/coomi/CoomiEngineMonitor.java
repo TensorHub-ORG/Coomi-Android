@@ -35,7 +35,7 @@ public class CoomiEngineMonitor extends Service {
     private static final String LOG_TAG = "CoomiEngineMonitor";
     private static final int NOTIFICATION_ID = CoomiConstants.NOTIFICATION_ID;
     private static final int TASK_NOTIFICATION_ID = NOTIFICATION_ID + 1;
-    private static final int MONITOR_INTERVAL_MS = 30000; // 30s
+    private static final int MONITOR_INTERVAL_MS = 15000; // 15s: faster recovery when foregrounded
     private static final int RESTART_DELAY_MS = 5000;
     private static final int MAX_RESTART_ATTEMPTS = 5;
     // 引擎连续存活超过该时长才视为真正稳定、清零重启计数；1.4.7 的重启风暴里
@@ -113,10 +113,27 @@ public class CoomiEngineMonitor extends Service {
             NotificationManager nm = (NotificationManager) instance.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(TASK_NOTIFICATION_ID);
             instance.updateStatus(instance.mCurrentStatus);
+            // 回到前台立即做一次探活，不必等下一个轮询周期。
+            instance.mHandler.post(instance::checkAndRestartEngine);
         } else if (runningTaskCount() > 0) {
             sTaskBackground = true;
             instance.onTaskStateChanged(runningTaskCount(), runningTaskCount(), true);
         }
+    }
+
+    /** 用户是否在引导页配置过自启动权限。 */
+    static boolean isAutostartEnabled(Context context) {
+        try {
+            return context.getSharedPreferences("coomi_launcher", Context.MODE_PRIVATE)
+                .getBoolean("autostart_enabled", false);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /** 仅当界面在前台、存在运行中任务、或用户允许自启动时才主动拉起引擎。 */
+    private boolean canPullEngineUp() {
+        return sAppForeground || runningTaskCount() > 0 || isAutostartEnabled(this);
     }
 
     private static int runningTaskCount() {
@@ -175,9 +192,20 @@ public class CoomiEngineMonitor extends Service {
     private void scheduleRebind() {
         mHandler.postDelayed(() -> {
             if (mBound) return;
+            if (!canPullEngineUp()) {
+                Logger.logInfo(LOG_TAG, "Skipping rebind while backgrounded");
+                stopMonitoring();
+                stopSelf();
+                return;
+            }
             try {
                 Intent i = new Intent(this, CoomiService.class);
-                startService(i);
+                try {
+                    startService(i);
+                } catch (RuntimeException restricted) {
+                    // Android 12-15 background service restriction: fall back to bindService only.
+                    Logger.logWarn(LOG_TAG, "Cannot start CoomiService directly on rebind: " + restricted.getMessage());
+                }
                 bindService(i, mConnection, Context.BIND_AUTO_CREATE);
             } catch (Exception e) {
                 Logger.logError(LOG_TAG, "Rebind failed: " + e.getMessage());
@@ -193,8 +221,17 @@ public class CoomiEngineMonitor extends Service {
         Logger.logInfo(LOG_TAG, "Monitor created");
 
         Intent intent = new Intent(this, CoomiService.class);
-        startService(intent);
-        bindService(intent, mConnection, Context.BIND_AUTO_CREATE);
+        try {
+            startService(intent);
+        } catch (RuntimeException restricted) {
+            // Android 12-15 BackgroundServiceStartNotAllowedException: bindService still creates/binds it.
+            Logger.logWarn(LOG_TAG, "Cannot start CoomiService directly in onCreate: " + restricted.getMessage());
+        }
+        try {
+            bindService(intent, mConnection, Context.BIND_AUTO_CREATE);
+        } catch (RuntimeException error) {
+            Logger.logError(LOG_TAG, "bindService failed in onCreate: " + error.getMessage());
+        }
         createNotificationChannel();
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -208,9 +245,21 @@ public class CoomiEngineMonitor extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Logger.logInfo(LOG_TAG, "Monitor started");
+        if (intent == null && !canPullEngineUp()) {
+            Logger.logInfo(LOG_TAG, "Restarted by system while backgrounded; stopping without starting engine");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         Notification notification = buildNotification("Coomi 引擎运行中");
-        startForeground(NOTIFICATION_ID, notification);
-        return START_STICKY;
+        try {
+            startForeground(NOTIFICATION_ID, notification);
+        } catch (RuntimeException restricted) {
+            // Android 12-15 ForegroundServiceStartNotAllowedException when revived in background.
+            Logger.logWarn(LOG_TAG, "startForeground rejected by system: " + restricted.getMessage());
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        return START_NOT_STICKY;
     }
 
     @Override
@@ -302,6 +351,13 @@ public class CoomiEngineMonitor extends Service {
                     updateStatus("启动中…");
                     return;
                 }
+                if (!canPullEngineUp()) {
+                    Logger.logInfo(LOG_TAG, "Engine unhealthy while backgrounded; leaving stopped");
+                    mUnhealthyChecks = 0;
+                    stopMonitoring();
+                    stopSelf();
+                    return;
+                }
                 Logger.logWarn(LOG_TAG, "Engine process stayed unhealthy for "
                     + mUnhealthyChecks + " checks; restarting while idle");
                 mUnhealthyChecks = 0;
@@ -312,6 +368,12 @@ public class CoomiEngineMonitor extends Service {
                 long now = System.currentTimeMillis();
                 long uptimeMs = mEngineRunningSinceMs > 0 ? now - mEngineRunningSinceMs : -1;
                 mEngineRunningSinceMs = 0;
+                if (!canPullEngineUp()) {
+                    Logger.logInfo(LOG_TAG, "Engine stopped while backgrounded; leaving it stopped");
+                    stopMonitoring();
+                    stopSelf();
+                    return;
+                }
                 if (uptimeMs >= 0 && uptimeMs < ENGINE_STABLE_MS) {
                     // 快速崩溃：不重置重启计数，让 MAX_RESTART_ATTEMPTS 熔断可以生效。
                     Logger.logWarn(LOG_TAG, "Engine crashed " + uptimeMs
@@ -337,7 +399,10 @@ public class CoomiEngineMonitor extends Service {
         mRestartAttempts++;
         mRestartInFlight = true;
         Logger.logInfo(LOG_TAG, "Restart attempt " + mRestartAttempts);
-        enqueueRestartFeedbackThrottled(reason, mRestartAttempts);
+        // 仅在 90s 窗口内连续第 2 次及以上异常重启时才上报反馈，过滤锁屏/低内存单次自愈噪声。
+        if (mRestartAttempts >= 2) {
+            enqueueRestartFeedbackThrottled(reason, mRestartAttempts);
+        }
 
         mCoomiService.startEngine(result -> {
             mRestartInFlight = false;
@@ -356,10 +421,11 @@ public class CoomiEngineMonitor extends Service {
     }
 
     /**
-     * 重启反馈入队（5 分钟同因节流）：死循环场景下每几秒就重启一次，
-     * 不节流会把反馈通道刷爆（1.4.7 两台设备两天各产生数百条）。
+     * 引擎反复异常重启时，仅在前台且经 5 分钟同因节流后弹出显式询问窗口，
+     * 由用户决定是否上报，绝不静默上传。
      */
     private void enqueueRestartFeedbackThrottled(String reason, int attempt) {
+        if (!sAppForeground) return;
         long now = System.currentTimeMillis();
         synchronized (sFeedbackThrottleLock) {
             Long last = sLastRestartFeedbackAt.get(reason);
@@ -367,9 +433,8 @@ public class CoomiEngineMonitor extends Service {
             sLastRestartFeedbackAt.put(reason, now);
         }
         final String feedbackReason = reason + "（第 " + attempt + " 次）";
-        new Thread(() -> FeedbackManager.enqueueNativeError(CoomiEngineMonitor.this,
-            "performance", "引擎异常自动重启", feedbackReason, null),
-            "coomi-feedback-restart").start();
+        FeedbackManager.promptErrorReport(CoomiEngineMonitor.this,
+            "engine_restart", "引擎异常重启", feedbackReason, false, false);
     }
 
     // ── Notification ──
@@ -429,11 +494,9 @@ public class CoomiEngineMonitor extends Service {
     }
 
     private PendingIntent buildContentIntent(boolean task) {
-        Class<?> target = task || CoomiHomePreference.isChatHome(this)
-            ? com.termux.app.CoomiActivity.class : CoomiDashboardActivity.class;
-        Intent i = new Intent(this, target);
+        Intent i = new Intent(this, com.termux.app.CoomiActivity.class);
         i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        if (target == com.termux.app.CoomiActivity.class && !TextUtils.isEmpty(sTaskSessionId)) {
+        if (!TextUtils.isEmpty(sTaskSessionId)) {
             i.putExtra(com.termux.app.CoomiActivity.EXTRA_SESSION_ID, sTaskSessionId);
         }
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;

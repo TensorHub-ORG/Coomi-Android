@@ -1,79 +1,168 @@
-import { onBeforeUnmount, onMounted, ref, type Ref } from 'vue'
+import { onBeforeUnmount, ref, watch, type Ref } from 'vue'
 
 /**
  * 瀑布流跟随滚动。
  *
- * - 默认贴底：每次内容增长用 rAF 合并一次滚动，流式输出下不会一秒 setState 几十次；
- * - 用户往上滑超过阈值就脱离跟随（不再跟着往下跑），并露出「回到底部」；
- * - 重新滑到底部自动恢复跟随。
+ * 规则：只有用户自己的触摸/滚轮操作才决定脱离跟随；
+ * 虚拟列表重测量或内容长高不会误判为用户上翻；
+ * 且单帧内只写一次位置，避免输出时上下闪动。
  */
-const DETACH_PX = 40
-const REATTACH_PX = 14
-/** scrollTop 是小数，写进去再读回来可能差一点点。 */
+const DETACH_PX = 12
+const REATTACH_PX = 8
 const SAME_POS_PX = 2
-/** 「回到底部」的平滑滚动期间不判定脱离 —— 那一路的 scroll 事件都是我们自己发的。 */
+const INERTIA_MS = 700
+const DETACH_COOLDOWN_MS = 400
 const SMOOTH_MS = 800
 
-export function useAutoScroll(target: Ref<HTMLElement | null>) {
+export function useAutoScroll(
+  target: Ref<HTMLElement | null>,
+  settleVirtualBottom?: () => void,
+) {
   const following = ref(true)
   let raf = 0
-  /** 我们自己最后一次把 scrollTop 写成了多少。 */
-  let pinnedTop = -1
   let suppressUntil = 0
+  let touching = false
+  let touchReleaseTimer: ReturnType<typeof setTimeout> | null = null
+  let attached: HTMLElement | null = null
+  let lastInputTs = 0
+  let lastScrollTop = 0
+  let touchEndAt = 0
+  let detachedAt = 0
 
   function distanceFromBottom(el: HTMLElement): number {
     return el.scrollHeight - el.scrollTop - el.clientHeight
   }
 
-  /**
-   * 只有 scrollTop 真的被别人动过，才算「用户往上滑了」。
-   *
-   * 内容自己长高的时候 scrollTop 不动、距底变大：只看距离会把长回答刷到一半
-   * 误判成脱离跟随 —— 于是瀑布流卡在中间，剩下的字都在屏幕外面。
-   */
+  function detach() {
+    if (!following.value) return
+    following.value = false
+    detachedAt = performance.now()
+  }
+
   function onScroll() {
     const el = target.value
     if (!el) return
+    const now = performance.now()
+    const top = el.scrollTop
+    const movedUp = top < lastScrollTop - 4
+    lastScrollTop = top
     const d = distanceFromBottom(el)
-    if (following.value) {
-      const moved = Math.abs(el.scrollTop - pinnedTop) > SAME_POS_PX
-      if (moved && d > DETACH_PX && performance.now() >= suppressUntil) following.value = false
-    } else if (d < REATTACH_PX) {
-      following.value = true
+
+    if (!following.value) {
+      if (d < REATTACH_PX && now - detachedAt > DETACH_COOLDOWN_MS && now >= suppressUntil) {
+        following.value = true
+      }
+      return
     }
+
+    if (now < suppressUntil) return
+    const touchingNow = touching || now - touchEndAt < INERTIA_MS
+    const recentWheel = now - lastInputTs < 250
+    if (d > DETACH_PX && movedUp && (touchingNow || recentWheel)) {
+      detach()
+      return
+    }
+    if (d > DETACH_PX && touching) detach()
   }
 
   /** 内容变化后调用；只在跟随态生效。 */
   function follow() {
-    if (!following.value) return
+    if (!following.value || touching) return
     if (raf) return
     raf = requestAnimationFrame(() => {
       raf = 0
-      const el = target.value
-      if (!el || !following.value) return
-      el.scrollTop = el.scrollHeight
-      pinnedTop = el.scrollTop
+      const scroller = target.value
+      if (!scroller || !following.value || touching) return
+      const bottom = scroller.scrollHeight
+      if (settleVirtualBottom) {
+        settleVirtualBottom()
+      } else if (Math.abs(scroller.scrollTop - (bottom - scroller.clientHeight)) > SAME_POS_PX) {
+        scroller.scrollTop = bottom
+      }
+      lastScrollTop = scroller.scrollTop
     })
   }
 
+  /** 无条件回到底部（进入会话 / 切换会话 / 点击“回到底部”）。 */
   function jumpToBottom() {
     const el = target.value
     if (!el) return
     following.value = true
+    touching = false
     suppressUntil = performance.now() + SMOOTH_MS
-    const noMotion = document.documentElement.dataset.allAnimationsOff === '1'
-      || window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    el.scrollTo({ top: el.scrollHeight, behavior: noMotion ? 'auto' : 'smooth' })
+    el.scrollTop = el.scrollHeight
+    settleVirtualBottom?.()
+    lastScrollTop = el.scrollTop
   }
 
-  onMounted(() => {
-    target.value?.addEventListener('scroll', onScroll, { passive: true })
+  function onTouchStart() {
+    touching = true
+    touchEndAt = 0
+    if (touchReleaseTimer) { clearTimeout(touchReleaseTimer); touchReleaseTimer = null }
+    const el = target.value
+    if (el) lastScrollTop = el.scrollTop
+    lastInputTs = performance.now()
+  }
+
+  function onTouchMove() {
+    lastInputTs = performance.now()
+  }
+
+  function onTouchEnd() {
+    touching = false
+    touchEndAt = performance.now()
+    if (touchReleaseTimer) clearTimeout(touchReleaseTimer)
+    touchReleaseTimer = setTimeout(() => {
+      touchReleaseTimer = null
+      const el = target.value
+      if (!el) return
+      if (!following.value && distanceFromBottom(el) < REATTACH_PX
+        && performance.now() - detachedAt > DETACH_COOLDOWN_MS) {
+        following.value = true
+      }
+    }, 120)
+  }
+
+  function markUserInput() {
+    lastInputTs = performance.now()
+    const el = target.value
+    if (el) lastScrollTop = el.scrollTop
+  }
+
+  function detachListeners(el: HTMLElement | null) {
+    if (!el) return
+    el.removeEventListener('scroll', onScroll)
+    el.removeEventListener('touchstart', onTouchStart)
+    el.removeEventListener('touchmove', onTouchMove)
+    el.removeEventListener('touchend', onTouchEnd)
+    el.removeEventListener('touchcancel', onTouchEnd)
+    el.removeEventListener('wheel', markUserInput)
+    el.removeEventListener('pointerdown', markUserInput)
+  }
+
+  function attach(el: HTMLElement | null) {
+    if (attached === el) return
+    detachListeners(attached)
+    attached = el
+    if (!el) return
+    lastScrollTop = el.scrollTop
+    el.addEventListener('scroll', onScroll, { passive: true })
+    el.addEventListener('touchstart', onTouchStart, { passive: true })
+    el.addEventListener('touchmove', onTouchMove, { passive: true })
+    el.addEventListener('touchend', onTouchEnd, { passive: true })
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    el.addEventListener('wheel', markUserInput, { passive: true })
+    el.addEventListener('pointerdown', markUserInput, { passive: true })
     follow()
-  })
+  }
+
+  watch(target, attach, { immediate: true })
 
   onBeforeUnmount(() => {
-    target.value?.removeEventListener('scroll', onScroll)
+    detachListeners(attached)
+    attached = null
     if (raf) cancelAnimationFrame(raf)
+    if (touchReleaseTimer) clearTimeout(touchReleaseTimer)
   })
 
   return { following, follow, jumpToBottom }

@@ -47,6 +47,5 @@ export const router = createRouter({
     { path: '/restore', name: 'restore', component: () => import('@/views/RestoreView.vue') },
     { path: '/ops', name: 'ops', component: () => import('@/views/OpsView.vue') },
     { path: '/data', name: 'data', component: () => import('@/views/DataView.vue') },
-    { path: '/ux-program', name: 'ux-program', component: () => import('@/views/UxProgramView.vue') },
   ],
 })

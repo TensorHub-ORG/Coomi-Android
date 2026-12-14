@@ -85,11 +85,10 @@ public class CoomiSetupActivity extends AppCompatActivity {
             if (cur < STEP_COUNT - 1) {
                 mViewPager.setCurrentItem(cur + 1);
             } else {
-                // All done — go to dashboard
-                // 演示包没有真实部署状态可查，走完一次就记下来，下次直接进仪表盘。
+                // All done — enter chat workspace directly
                 if (CoomiDemo.isEnabled()) CoomiDemo.markOnboarded(this);
                 CoomiLauncherActivity.markSetupCompleted(this);
-                Intent intent = new Intent(this, CoomiDashboardActivity.class);
+                Intent intent = new Intent(this, com.termux.app.CoomiActivity.class);
                 startActivity(intent);
                 finish();
             }

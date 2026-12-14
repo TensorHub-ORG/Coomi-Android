@@ -5,7 +5,7 @@ import ToolGroup from '@/components/ToolGroup.vue'
 import ReasoningBlock from '@/components/ReasoningBlock.vue'
 import NoticeItem from '@/components/NoticeItem.vue'
 
-defineProps<{ block: TimelineLeaf }>()
+defineProps<{ block: TimelineLeaf; inProcess?: boolean }>()
 </script>
 
 <template>
@@ -14,6 +14,7 @@ defineProps<{ block: TimelineLeaf }>()
     <MessageBubble
       v-if="block.item.kind === 'user' || block.item.kind === 'assistant'"
       :msg="block.item"
+      :in-process="inProcess"
     />
     <ReasoningBlock v-else-if="block.item.kind === 'reasoning'" :block="block.item" />
     <NoticeItem v-else-if="block.item.kind === 'notice'" :notice="block.item" />

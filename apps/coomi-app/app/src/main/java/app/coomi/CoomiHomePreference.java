@@ -22,11 +22,11 @@ public final class CoomiHomePreference {
     }
 
     public static String getHomeRoute(Context context) {
-        return prefs(context).getString(KEY_HOME_ROUTE, ROUTE_CONSOLE);
+        return prefs(context).getString(KEY_HOME_ROUTE, ROUTE_CHAT);
     }
 
     public static boolean isChatHome(Context context) {
-        return ROUTE_CHAT.equals(getHomeRoute(context));
+        return true;
     }
 
     public static void setHomeRoute(Context context, String route) {

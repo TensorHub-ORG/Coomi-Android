@@ -42,7 +42,6 @@ mod web;
 mod session_view;
 mod workflow;
 mod snapshot_schedule;
-mod ux_profile;
 
 #[derive(Debug, Parser)]
 #[command(

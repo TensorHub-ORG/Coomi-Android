@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import PageHead from '@/components/PageHead.vue'
 import CoomiIcon from '@/components/CoomiIcon.vue'
@@ -11,6 +11,7 @@ type MemoryType = 'user' | 'feedback' | 'project' | 'reference'
 interface MemoryItem {
   name: string
   description: string
+  annotation?: string | null
   content: string
   scope: Scope
   type: MemoryType
@@ -29,6 +30,28 @@ const notice = ref('')
 const expanded = ref(new Set<string>())
 const pendingDelete = ref<MemoryItem | null>(null)
 const deletingName = ref('')
+
+const query = ref('')
+const PAGE_SIZE = 40
+const visibleCount = ref(PAGE_SIZE)
+
+const filtered = computed(() => {
+  const keyword = query.value.trim().toLowerCase()
+  if (!keyword) return memories.value
+  return memories.value.filter(item =>
+    item.name.toLowerCase().includes(keyword)
+    || (item.description ?? '').toLowerCase().includes(keyword)
+    || (item.annotation ?? '').toLowerCase().includes(keyword),
+  )
+})
+const visible = computed(() => filtered.value.slice(0, visibleCount.value))
+const hasMore = computed(() => filtered.value.length > visibleCount.value)
+
+watch(query, () => { visibleCount.value = PAGE_SIZE })
+
+function loadMore() {
+  visibleCount.value = Math.min(visibleCount.value + PAGE_SIZE, filtered.value.length)
+}
 
 function toggleExpanded(name: string) {
   const next = new Set(expanded.value)
@@ -53,7 +76,7 @@ async function load() {
 function createMemory() {
   editingExisting.value = false
   editing.value = {
-    name: '', description: '', content: '', scope: 'global', type: 'user',
+    name: '', description: '', annotation: '', content: '', scope: 'global', type: 'user',
     lifecycle: 'candidate', hit_count: 0, last_triggered: null,
   }
 }
@@ -120,25 +143,39 @@ onMounted(load)
     </PageHead>
     <main class="body">
       <div v-if="props.embedded" class="embedded-toolbar"><span>内建记忆库</span><button aria-label="新增记忆" @click="createMemory"><CoomiIcon name="plus" :size="17" />新增</button></div>
-      <p class="scope-note">这里只管理 Coomi 内建持久记忆，与任何 MCP、Skill 或第三方记忆扩展无关。</p>
+      <p class="scope-note">这里只管理 Coomi 内建持久记忆（仅索引注入上下文，正文按需读取），与第三方扩展无关。</p>
+      <input
+        v-model="query"
+        class="search"
+        type="search"
+        placeholder="搜索名称 / 描述 / 批注"
+      />
       <p v-if="loading" class="empty">加载中…</p>
-      <p v-else-if="!memories.length" class="empty">暂无内建持久记忆</p>
-      <article v-for="item in memories" :key="item.name" :class="['memory', { expanded: expanded.has(item.name) }]">
+      <p v-else-if="!filtered.length" class="empty">{{ query.trim() ? '没有匹配的持久记忆' : '暂无内建持久记忆' }}</p>
+      <article v-for="item in visible" :key="item.name" :class="['memory', { expanded: expanded.has(item.name) }]">
         <button class="memory-head" :aria-expanded="expanded.has(item.name)" @click="toggleExpanded(item.name)">
           <div><h2>{{ item.name }}</h2><p class="description">{{ item.description || '无描述' }}</p></div>
           <span :class="['life', item.lifecycle]">{{ item.lifecycle }}</span>
           <CoomiIcon class="chevron" name="chevronDown" :size="17" />
         </button>
-        <p :class="['content', { preview: !expanded.has(item.name) }]">{{ item.content }}</p>
+        <!-- 折叠态不渲染完整正文，避免记忆条数增多时列表掉帧 -->
+        <p v-if="!expanded.has(item.name)" class="content preview">
+          {{ item.annotation || item.description || item.content.slice(0, 80) }}
+        </p>
+        <p v-else class="content">{{ item.content }}</p>
+        <p v-if="item.annotation && expanded.has(item.name)" class="annotation">批注：{{ item.annotation }}</p>
         <div v-if="expanded.has(item.name)" class="meta">
           <span>{{ item.scope }}</span><span>命中 {{ item.hit_count }} 次</span>
           <span>{{ item.last_triggered ? `最近 ${new Date(item.last_triggered).toLocaleDateString()}` : '从未命中' }}</span>
         </div>
         <div v-if="expanded.has(item.name)" class="actions">
-          <button @click="editing = { ...item }; editingExisting = true"><CoomiIcon name="pencil" :size="15" />编辑</button>
+          <button @click="editing = { ...item, annotation: item.annotation ?? '' }; editingExisting = true"><CoomiIcon name="pencil" :size="15" />编辑</button>
           <button class="danger" :disabled="deletingName === item.name" @click="requestRemove(item)"><CoomiIcon name="trash" :size="15" />删除</button>
         </div>
       </article>
+      <button v-if="hasMore" class="load-more" type="button" @click="loadMore">
+        加载更多（还有 {{ filtered.length - visibleCount }} 条）
+      </button>
       <p v-if="notice" class="notice">{{ notice }}</p>
     </main>
     <div v-if="editing" class="scrim" @click.self="editing = null">
@@ -149,6 +186,7 @@ onMounted(load)
         </div>
         <label>名称<input v-model="editing.name" :disabled="editingExisting" maxlength="80" placeholder="英文、数字、- 或 _" /></label>
         <label>描述<input v-model="editing.description" maxlength="240" /></label>
+        <label>用途批注（可选）<input v-model="editing.annotation" maxlength="240" placeholder="什么时候应让 AI 按需读取这条记忆" /></label>
         <div class="selects">
           <label>范围<select v-model="editing.scope"><option value="global">全局</option><option value="project">项目</option><option value="local">当前目录</option></select></label>
           <label>类型<select v-model="editing.type"><option value="user">用户偏好</option><option value="feedback">纠正反馈</option><option value="project">项目信息</option><option value="reference">参考信息</option></select></label>
@@ -200,11 +238,16 @@ onMounted(load)
 .notice { margin: 10px 2px; color: var(--text-2); font-size: 12.5px; }
 .scrim { position: fixed; inset: 0; z-index: 20; display: flex; align-items: flex-end; background: rgba(0,0,0,.45); }
 .editor { width: 100%; max-height: 90%; overflow-y: auto; padding: 16px 14px calc(var(--safe-bottom) + 16px); border-radius: 8px 8px 0 0; background: var(--bg); }
+.editor::-webkit-scrollbar-track { margin: 8px 0 6px; }
 .editor-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .editor label { display: flex; flex-direction: column; gap: 5px; margin-top: 10px; font-size: 12px; color: var(--text-2); }
 .editor input, .editor select, .editor textarea { width: 100%; padding: 10px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--fill); color: var(--text); font: inherit; }
 .editor textarea { resize: vertical; line-height: 1.5; }
 .selects { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+.search { width: 100%; min-height: 40px; margin: 0 0 10px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg); color: var(--text); font-size: 13.5px; }
+.search::placeholder { color: var(--text-3); }
+.load-more { width: 100%; min-height: 44px; margin-top: 8px; border-radius: var(--r-md); background: var(--fill); color: var(--text-2); font-size: 13px; }
+.annotation { margin-top: 8px; padding-left: 8px; border-left: 2px solid var(--blue-border); color: var(--text-3); font-size: 12px; line-height: 1.6; }
 .save { width: 100%; min-height: 44px; margin-top: 14px; border-radius: var(--r-md); background: var(--blue); color: #fff; font-weight: 650; }
 .confirm-scrim { align-items: center; padding: 18px; }
 .confirm-dialog { width: 100%; max-width: 360px; margin: auto; padding: 18px; border-radius: var(--r-card); background: var(--bg); box-shadow: var(--shadow-2); }

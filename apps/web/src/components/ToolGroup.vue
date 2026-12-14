@@ -94,11 +94,12 @@ const miniLabel = computed(() => {
 
 <style scoped>
 .group {
-  border: 1px solid var(--border); border-radius: var(--r-md);
+  border: 1px solid var(--blue-border); border-radius: var(--r-md);
   background: var(--fill); overflow: hidden;
 }
-.group.run { border-color: var(--blue-border); }
-.group.err { border-color: var(--danger-border); }
+.group.run,
+.group.ok,
+.group.err { border-color: var(--blue-border); }
 
 .ghead {
   display: flex; align-items: center; gap: 9px;
@@ -110,17 +111,17 @@ const miniLabel = computed(() => {
 .gicon {
   display: grid; place-items: center; flex-shrink: 0;
   width: 22px; height: 22px; border-radius: 8px;
-  background: var(--bg); color: var(--text-2);
+  background: var(--bg); color: var(--blue);
 }
-.gicon.run { color: var(--blue); }
-.gicon.err { color: var(--danger); }
-.gicon.ok { color: var(--ok); }
+.gicon.run,
+.gicon.ok,
+.gicon.err { color: var(--blue); }
 
 .gtitle { flex: 1; min-width: 0; font-size: 13.5px; font-weight: 600; color: var(--text); }
 .gsum { flex-shrink: 0; font-size: 11.5px; font-weight: 600; color: var(--text-3); }
-.gsum.run { color: var(--blue); }
+.gsum.run,
+.gsum.ok { color: var(--blue); }
 .gsum.err { color: var(--danger); }
-.gsum.ok { color: var(--ok); }
 .gms { flex-shrink: 0; font-size: 11.5px; color: var(--text-3); }
 .gchev { flex-shrink: 0; color: var(--text-3); transition: transform .18s; }
 .gchev.open { transform: rotate(90deg); }
@@ -135,22 +136,24 @@ const miniLabel = computed(() => {
 
 .glist { display: flex; flex-direction: column; gap: 7px; padding: 0 7px 8px; }
 
-/* ── 极简界面模式：工具调用折叠成一小块方框 ── */
+/* ── 极简界面模式：工具调用折叠成一小块方框（运行/成功/失败统一用蓝色，仅右侧失败字标红） ── */
 .mini-tool {
   display: flex; align-items: center; gap: 7px;
   width: 100%; min-height: 30px; padding: 4px 9px;
-  border: 1px solid var(--border); border-radius: var(--r-sm);
-  background: var(--fill); text-align: left;
+  border: 1px solid var(--blue-border); border-radius: var(--r-sm);
+  background: var(--blue-soft); text-align: left;
 }
-.mini-tool.run { border-color: var(--blue-border); background: var(--blue-soft); }
-.mini-tool.err { border-color: var(--danger-border); background: var(--danger-soft); }
+.mini-tool.run,
+.mini-tool.ok,
+.mini-tool.err { border-color: var(--blue-border); background: var(--blue-soft); }
 .mini-ic {
   display: grid; place-items: center; flex-shrink: 0;
   width: 20px; height: 20px; border-radius: 6px;
-  background: var(--bg); color: var(--text-2); font-size: 12px;
+  background: var(--bg); color: var(--blue); font-size: 12px;
 }
-.mini-ic.run { color: var(--blue); }
-.mini-ic.err { color: var(--danger); }
+.mini-ic.run,
+.mini-ic.ok,
+.mini-ic.err { color: var(--blue); }
 .mini-txt {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 11.5px; color: var(--text-2);

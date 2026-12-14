@@ -29,19 +29,26 @@ const toolsCache = new Map<string, { block: ToolsBlock; members: readonly ToolCa
 let lastBlocks: TimelineBlockItem[] = []
 const processCache = new Map<string, Extract<TimelineBlockItem, { t: 'process' }>>()
 
+function isRenderableTimelineItem(item: Timelineitem): boolean {
+  if (item.kind === 'assistant') return item.content.trim().length > 0
+  if (item.kind === 'reasoning') return item.content.trim().length > 0
+  return true
+}
+
 export function buildTimelineBlocks(items: readonly Timelineitem[], running = false): TimelineBlockItem[] {
+  const visibleItems = items.filter(isRenderableTimelineItem)
   const blocks: TimelineLeaf[] = []
   const seenOne = new Set<string>()
   const seenTools = new Set<string>()
 
   let index = 0
-  while (index < items.length) {
-    const item = items[index]
+  while (index < visibleItems.length) {
+    const item = visibleItems[index]
     if (item.kind === 'tool') {
       // 连续的工具调用合并成一组；组内的卡片对象本身是稳定的（store 原地改属性）。
       const members: ToolCard[] = []
-      while (index < items.length && items[index].kind === 'tool' && items[index].turnId === item.turnId) {
-        members.push(items[index] as ToolCard)
+      while (index < visibleItems.length && visibleItems[index].kind === 'tool' && visibleItems[index].turnId === item.turnId) {
+        members.push(visibleItems[index] as ToolCard)
         index += 1
       }
       const key = `g:${members[0].callId}`
@@ -71,9 +78,18 @@ export function buildTimelineBlocks(items: readonly Timelineitem[], running = fa
 
   // Turn IDs prevent unrelated tasks being merged. The final answer, notices,
   // questions and pending approvals remain outside the collapsible process.
+  // Any assistant message followed by later tool calls or reasoning stages in
+  // the same turn is an intermediate execution update and stays inside process.
   const finalAnswers = new Map<string, Timelineitem>()
-  for (const item of items) if (item.turnId && item.kind === 'assistant') finalAnswers.set(item.turnId, item)
-  const activeTurn = running ? [...items].reverse().find(item => item.turnId)?.turnId : undefined
+  for (const item of visibleItems) {
+    if (!item.turnId) continue
+    if (item.kind === 'assistant') {
+      finalAnswers.set(item.turnId, item)
+    } else if (item.kind === 'tool' || item.kind === 'reasoning') {
+      finalAnswers.delete(item.turnId)
+    }
+  }
+  const activeTurn = running ? [...visibleItems].reverse().find(item => item.turnId)?.turnId : undefined
   function processTurn(block: TimelineLeaf): string | undefined {
     if (block.t === 'tools') return block.cards.some(c => c.status === 'awaiting_approval') ? undefined : block.cards[0].turnId
     const item = block.item

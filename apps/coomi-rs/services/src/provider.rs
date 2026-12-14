@@ -37,13 +37,24 @@ pub struct HttpModelProvider {
     key_cursor: std::sync::atomic::AtomicUsize,
 }
 
+fn shared_provider_client() -> Result<Client> {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(180))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()
+        .context("failed to build provider HTTP client")?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 impl HttpModelProvider {
     pub fn new(config: ProviderConfig) -> Result<Self> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
-            .build()
-            .context("failed to build provider HTTP client")?;
+        let client = shared_provider_client()?;
         Ok(Self { config, client, key_cursor: std::sync::atomic::AtomicUsize::new(0) })
     }
 
@@ -103,10 +114,20 @@ impl HttpModelProvider {
         let message = value
             .pointer("/choices/0/message")
             .context("provider response has no choices[0].message")?;
-        let content = text_content(message.get("content"));
+        let mut reasoning = extract_reasoning_from_object(message);
+        let reasoning_details = extract_reasoning_details_raw(message);
+        let (raw_content, part_reasoning) = extract_content_parts(message.get("content"));
+        append_reasoning_segment(&mut reasoning, &part_reasoning);
+        let (mut content, inline_reasoning) = split_inline_thinking(&raw_content);
+        append_reasoning_segment(&mut reasoning, &inline_reasoning);
+        if content.trim().is_empty() {
+            content.clear();
+        }
         let (tool_calls, invalid_tool_calls) = parse_openai_tool_calls(message.get("tool_calls"))?;
         Ok(ModelResponse {
             content,
+            reasoning,
+            reasoning_details,
             tool_calls,
             invalid_tool_calls,
             usage: openai_usage(value.get("usage")),
@@ -170,7 +191,7 @@ impl HttpModelProvider {
             state.consume(&value, observer)
         })
         .await?;
-        state.finish()
+        state.finish_with_observer(observer)
     }
 
     /// DeepSeek 账号端点不是 OpenAI 协议。这里把 Coomi 历史折叠成官方 prompt，
@@ -263,7 +284,7 @@ impl HttpModelProvider {
                 let think = nested_string(&value, &["reasoning_delta", "thinking_delta", "think_delta"])
                     .or_else(|| value.pointer("/choices/0/delta/reasoning_content").and_then(Value::as_str))
                     .unwrap_or("");
-                if !think.is_empty() {
+                if !think.is_empty() && !is_opaque_encrypted_reasoning(think) {
                     reasoning.push_str(think);
                     if let Some(obs) = observer { obs.on_reasoning_delta(think); }
                 }
@@ -273,12 +294,16 @@ impl HttpModelProvider {
         if let Some(data) = pending.trim().strip_prefix("data:") {
             if let Ok(value) = serde_json::from_str::<Value>(data.trim()) {
                 if let Some(delta) = nested_string(&value, &["text_delta", "content_delta", "text", "content"]) {
-                    content.push_str(delta);
-                    if let Some(obs) = observer { obs.on_text_delta(delta); }
+                    if !delta.is_empty() {
+                        content.push_str(delta);
+                        if let Some(obs) = observer { obs.on_text_delta(delta); }
+                    }
                 }
                 if let Some(delta) = nested_string(&value, &["reasoning_delta", "thinking_delta", "think_delta"]) {
-                    reasoning.push_str(delta);
-                    if let Some(obs) = observer { obs.on_reasoning_delta(delta); }
+                    if !delta.is_empty() && !is_opaque_encrypted_reasoning(delta) {
+                        reasoning.push_str(delta);
+                        if let Some(obs) = observer { obs.on_reasoning_delta(delta); }
+                    }
                 }
             }
         }
@@ -291,6 +316,8 @@ impl HttpModelProvider {
         let tool_calls = parse_deepseek_tool_call(&content).into_iter().collect();
         Ok(ModelResponse {
             content,
+            reasoning,
+            reasoning_details: Vec::new(),
             tool_calls,
             invalid_tool_calls: Vec::new(),
             usage: TokenUsage::default(),
@@ -422,7 +449,8 @@ impl HttpModelProvider {
         );
         let response = self.send_with_reasoning_fallback(&endpoint, &body, request.session_id.as_deref()).await?;
         let value = checked_json(response, "response_body").await?;
-        let mut content = String::new();
+        let mut raw_content = String::new();
+        let mut reasoning = String::new();
         let mut tool_calls = Vec::new();
         let mut invalid_tool_calls = Vec::new();
         for item in value
@@ -431,6 +459,24 @@ impl HttpModelProvider {
             .context("responses payload has no output array")?
         {
             match item.get("type").and_then(Value::as_str) {
+                Some("reasoning") => {
+                    for key in ["summary", "content"] {
+                        for part in item
+                            .get(key)
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(text) = part
+                                .get("text")
+                                .or_else(|| part.get("summary"))
+                                .and_then(Value::as_str)
+                            {
+                                append_reasoning_segment(&mut reasoning, text);
+                            }
+                        }
+                    }
+                }
                 Some("message") => {
                     for part in item
                         .get("content")
@@ -443,7 +489,7 @@ impl HttpModelProvider {
                             Some("output_text" | "text")
                         ) && let Some(text) = part.get("text").and_then(Value::as_str)
                         {
-                            content.push_str(text);
+                            raw_content.push_str(text);
                         }
                     }
                 }
@@ -454,8 +500,15 @@ impl HttpModelProvider {
                 _ => {}
             }
         }
+        let (mut content, inline_reasoning) = split_inline_thinking(&raw_content);
+        append_reasoning_segment(&mut reasoning, &inline_reasoning);
+        if content.trim().is_empty() {
+            content.clear();
+        }
         Ok(ModelResponse {
             content,
+            reasoning,
+            reasoning_details: Vec::new(),
             tool_calls,
             invalid_tool_calls,
             usage: responses_usage(value.get("usage")),
@@ -609,7 +662,8 @@ impl HttpModelProvider {
             "response_body",
         )
         .await?;
-        let mut content = String::new();
+        let mut raw_content = String::new();
+        let mut reasoning = String::new();
         let mut tool_calls = Vec::new();
         let mut invalid_tool_calls = Vec::new();
         let content_blocks = value
@@ -624,9 +678,19 @@ impl HttpModelProvider {
         for block in content_blocks
         {
             match block.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    if let Some(thought) = block
+                        .get("thinking")
+                        .or_else(|| block.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        append_reasoning_segment(&mut reasoning, thought);
+                    }
+                }
+                Some("redacted_thinking") => {}
                 Some("text") => {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
-                        content.push_str(text);
+                        raw_content.push_str(text);
                     }
                 }
                 Some("tool_use") => {
@@ -645,9 +709,16 @@ impl HttpModelProvider {
                 _ => {}
             }
         }
+        let (mut content, inline_reasoning) = split_inline_thinking(&raw_content);
+        append_reasoning_segment(&mut reasoning, &inline_reasoning);
+        if content.trim().is_empty() {
+            content.clear();
+        }
         let usage = anthropic_usage(value.get("usage"));
         Ok(ModelResponse {
             content,
+            reasoning,
+            reasoning_details: Vec::new(),
             tool_calls,
             invalid_tool_calls,
             usage,
@@ -716,12 +787,18 @@ impl HttpModelProvider {
             .pointer("/candidates/0/content/parts")
             .and_then(Value::as_array)
             .context("gemini response has no candidate content")?;
-        let mut content = String::new();
+        let mut raw_content = String::new();
+        let mut reasoning = String::new();
         let mut tool_calls = Vec::new();
         let mut invalid_tool_calls = Vec::new();
         for (index, part) in parts.iter().enumerate() {
+            let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
             if let Some(text) = part.get("text").and_then(Value::as_str) {
-                content.push_str(text);
+                if is_thought {
+                    append_reasoning_segment(&mut reasoning, text);
+                } else {
+                    raw_content.push_str(text);
+                }
             }
             if let Some(call) = part.get("functionCall") {
                 let id = format!("gemini-call-{index}");
@@ -746,9 +823,16 @@ impl HttpModelProvider {
                 }
             }
         }
+        let (mut content, inline_reasoning) = split_inline_thinking(&raw_content);
+        append_reasoning_segment(&mut reasoning, &inline_reasoning);
+        if content.trim().is_empty() {
+            content.clear();
+        }
         let usage = value.get("usageMetadata");
         Ok(ModelResponse {
             content,
+            reasoning,
+            reasoning_details: Vec::new(),
             tool_calls,
             invalid_tool_calls,
             usage: TokenUsage {
@@ -812,8 +896,8 @@ impl HttpModelProvider {
         builder
     }
 
-    /// 400 兜底：逐级剥离非标准参数后重试（reasoning → top_k → 并行工具 → 全部工具），
-    /// 直到成功或全部失败。全部失败时返回首个响应的原始错误详情。
+    /// 400/422 兜底：逐级剥离非标准参数后重试（reasoning → top_k → 并行工具 → tool_choice → 全部工具），
+    /// 直到成功或全部失败。报文结构错误立即返回，全部失败时保留最后一次失败的状态码与错误详情。
     async fn send_with_reasoning_fallback(
         &self,
         endpoint: &str,
@@ -829,7 +913,8 @@ impl HttpModelProvider {
             .send()
             .await
             .map_err(|error| transport_error("request_send", error))?;
-        if response.status().as_u16() != 400 {
+        let initial_status = response.status().as_u16();
+        if initial_status != 400 && initial_status != 422 {
             return Ok(response);
         }
 
@@ -840,6 +925,24 @@ impl HttpModelProvider {
             .text()
             .await
             .map_err(|error| transport_error("response_body", error))?;
+
+        // 报文结构错误（messages 里混进裸字符串、role 缺失等）立刻失败，不白跑降级阶梯。
+        // 若请求体在 messages[] 上附带了推理回传字段（reasoning/reasoning_content/reasoning_details），
+        // 严格网关可能报 messages[i] 未知字段，仍需先走剥离回传推理字段的降级步。
+        if is_request_shape_error(&first_body.to_ascii_lowercase())
+            && !has_message_reasoning_fields(body)
+        {
+            return Err(ProviderRequestError {
+                phase: "response_body",
+                kind: ProviderErrorKind::Http,
+                status: Some(first_status.as_u16()),
+                retry_after_ms: first_retry_after_ms,
+                request_id: first_request_id,
+                retryable: false,
+                detail: safe_http_error_detail(first_status.as_u16(), &first_body),
+            }
+            .into());
+        }
 
         // Some compatible gateways require an explicit non-prefill flag even
         // for a normal summary request. Only adapt after that exact rejection.
@@ -855,15 +958,18 @@ impl HttpModelProvider {
             }
             let retry = self.with_provider_headers(self.authenticated(self.client.post(endpoint)), session_id)
                 .json(&compatible_body).send().await.map_err(|error| transport_error("request_send", error))?;
-            if retry.status().as_u16() != 400 { return Ok(retry); }
+            let retry_status = retry.status().as_u16();
+            if retry_status != 400 && retry_status != 422 { return Ok(retry); }
             let _ = retry.text().await;
         }
         let body = &compatible_body;
 
         // 阶梯：记录每次递减的 body，去重后依次尝试。
+        let mut last_status: Option<u16> = None;
+        let mut last_body = String::new();
         let mut steps: Vec<Value> = Vec::new();
-        let mut push_step = |value: Value, steps: &mut Vec<Value>| {
-            if value != *body {
+        let push_step = |value: Value, steps: &mut Vec<Value>| {
+            if value != *body && !steps.contains(&value) {
                 steps.push(value);
             }
         };
@@ -875,6 +981,16 @@ impl HttpModelProvider {
             },
             &mut steps,
         );
+        // 若严格网关拒绝历史工具调用消息里的 reasoning/reasoning_content/reasoning_details，
+        // 优先仅剥离历史消息上的推理字段，完整保留 tools 与顶层推理参数。
+        push_step(
+            {
+                let mut value = body.clone();
+                remove_message_reasoning_fields(&mut value);
+                value
+            },
+            &mut steps,
+        );
         push_step(
             {
                 let mut value = body.clone();
@@ -887,6 +1003,16 @@ impl HttpModelProvider {
             {
                 let mut value = body.clone();
                 remove_reasoning_fields(&mut value);
+                remove_message_reasoning_fields(&mut value);
+                value
+            },
+            &mut steps,
+        );
+        push_step(
+            {
+                let mut value = body.clone();
+                remove_reasoning_fields(&mut value);
+                remove_message_reasoning_fields(&mut value);
                 remove_json_field(&mut value, "top_k");
                 value
             },
@@ -896,16 +1022,31 @@ impl HttpModelProvider {
             {
                 let mut value = body.clone();
                 remove_reasoning_fields(&mut value);
+                remove_message_reasoning_fields(&mut value);
                 remove_json_field(&mut value, "top_k");
                 remove_json_field(&mut value, "parallel_tool_calls");
                 value
             },
             &mut steps,
         );
+        // 兼容仅接受 tools 但拒绝 tool_choice 的网关，优先保留 tools。
         push_step(
             {
                 let mut value = body.clone();
                 remove_reasoning_fields(&mut value);
+                remove_message_reasoning_fields(&mut value);
+                remove_json_field(&mut value, "top_k");
+                remove_json_field(&mut value, "parallel_tool_calls");
+                remove_json_field(&mut value, "tool_choice");
+                value
+            },
+            &mut steps,
+        );
+        push_step(
+            {
+                let mut value = body.clone();
+                remove_reasoning_fields(&mut value);
+                remove_message_reasoning_fields(&mut value);
                 remove_json_field(&mut value, "top_k");
                 remove_json_field(&mut value, "parallel_tool_calls");
                 remove_optional_capability_fields(&mut value);
@@ -915,6 +1056,12 @@ impl HttpModelProvider {
         );
 
         for fallback in &steps {
+            if fallback.get("tools").is_none() && body.get("tools").is_some() {
+                eprintln!(
+                    "[provider] all degradation steps failed to keep tools; retrying without tool calling (model={})",
+                    body.get("model").and_then(Value::as_str).unwrap_or("?")
+                );
+            }
             let retry = self
                 .with_provider_headers(
                     self.authenticated(self.client.post(endpoint)),
@@ -924,21 +1071,28 @@ impl HttpModelProvider {
                 .send()
                 .await
                 .map_err(|error| transport_error("request_send", error))?;
-            if retry.status().as_u16() != 400 {
+            let status = retry.status().as_u16();
+            if status != 400 && status != 422 {
                 return Ok(retry);
             }
-            // 读走 body 以便复用连接，仅保留首个错误详情。
-            let _ = retry.text().await;
+            last_status = Some(status);
+            last_body = retry.text().await.unwrap_or_default();
         }
 
+        let final_status = last_status.unwrap_or(first_status.as_u16());
+        let final_body = if last_status.is_some() {
+            &last_body
+        } else {
+            &first_body
+        };
         Err(ProviderRequestError {
             phase: "response_body",
             kind: ProviderErrorKind::Http,
-            status: Some(first_status.as_u16()),
+            status: Some(final_status),
             retry_after_ms: first_retry_after_ms,
             request_id: first_request_id,
             retryable: false,
-            detail: safe_http_error_detail(first_status.as_u16(), &first_body),
+            detail: safe_http_error_detail(final_status, final_body),
         }
         .into())
     }
@@ -1133,6 +1287,30 @@ fn remove_reasoning_fields(body: &mut Value) {
     }
 }
 
+fn has_message_reasoning_fields(body: &Value) -> bool {
+    body.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message.get("reasoning").is_some()
+                    || message.get("reasoning_content").is_some()
+                    || message.get("reasoning_details").is_some()
+            })
+        })
+}
+
+fn remove_message_reasoning_fields(body: &mut Value) {
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("reasoning");
+                object.remove("reasoning_content");
+                object.remove("reasoning_details");
+            }
+        }
+    }
+}
+
 fn remove_json_field(body: &mut Value, key: &str) {
     if let Some(object) = body.as_object_mut() {
         object.remove(key);
@@ -1263,7 +1441,11 @@ impl ModelProvider for HttpModelProvider {
             ProviderKind::OpenAiResponses => self.openai_responses_stream(request, observer).await,
             ProviderKind::DeepseekAccount => self.deepseek_account(request, Some(observer)).await,
             ProviderKind::AnthropicMessages | ProviderKind::GeminiNative => {
-                self.complete(request).await
+                let response = self.complete(request).await?;
+                if !response.reasoning.is_empty() {
+                    observer.on_reasoning_delta(&response.reasoning);
+                }
+                Ok(response)
             }
         }
     }
@@ -1427,29 +1609,121 @@ struct PartialToolCall {
 #[derive(Default)]
 struct ChatStreamState {
     content: String,
+    reasoning: String,
+    reasoning_details: Vec<Value>,
+    inline_think: InlineThinkParser,
+    pending_leading_ws: String,
+    saw_inline_think: bool,
     tools: BTreeMap<usize, PartialToolCall>,
     usage: TokenUsage,
 }
 
+#[cfg(test)]
+struct NoopModelStreamObserver;
+
+#[cfg(test)]
+impl ModelStreamObserver for NoopModelStreamObserver {
+    fn on_text_delta(&self, _delta: &str) {}
+    fn on_reasoning_delta(&self, _delta: &str) {}
+}
+
 impl ChatStreamState {
+    fn emit_reasoning(&mut self, delta: &str, observer: &dyn ModelStreamObserver) {
+        if delta.is_empty() || is_opaque_encrypted_reasoning(delta) {
+            return;
+        }
+        self.reasoning.push_str(delta);
+        observer.on_reasoning_delta(delta);
+    }
+
+    fn emit_text(&mut self, delta: &str, observer: &dyn ModelStreamObserver) {
+        if delta.is_empty() {
+            return;
+        }
+        if self.content.is_empty() {
+            if delta.trim().is_empty() {
+                self.pending_leading_ws.push_str(delta);
+                return;
+            }
+            if self.saw_inline_think {
+                self.pending_leading_ws.clear();
+                let trimmed = delta.trim_start_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    self.content.push_str(trimmed);
+                    observer.on_text_delta(trimmed);
+                }
+                return;
+            }
+            if !self.pending_leading_ws.is_empty() {
+                let ws = std::mem::take(&mut self.pending_leading_ws);
+                self.content.push_str(&ws);
+                observer.on_text_delta(&ws);
+            }
+        }
+        self.content.push_str(delta);
+        observer.on_text_delta(delta);
+    }
+
+    fn push_content_str(&mut self, text: &str, observer: &dyn ModelStreamObserver) {
+        if text.is_empty() {
+            return;
+        }
+        let mut segments = Vec::new();
+        self.inline_think.push(text, &mut segments);
+        for segment in segments {
+            match segment {
+                InlineSegment::Text(piece) => self.emit_text(&piece, observer),
+                InlineSegment::Reasoning(piece) => {
+                    self.saw_inline_think = true;
+                    self.emit_reasoning(&piece, observer);
+                }
+            }
+        }
+    }
+
     fn consume(&mut self, value: &Value, observer: &dyn ModelStreamObserver) -> Result<()> {
         if value.get("usage").is_some_and(|usage| !usage.is_null()) {
             self.usage = openai_usage(value.get("usage"));
         }
-        let Some(delta) = value.pointer("/choices/0/delta")
-            .or_else(|| value.pointer("/choices/0/message")) else {
+        let Some(delta) = value
+            .pointer("/choices/0/delta")
+            .or_else(|| value.pointer("/choices/0/message"))
+        else {
             return Ok(());
         };
-        if let Some(reasoning) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
-            .and_then(Value::as_str)
-        {
-            observer.on_reasoning_delta(reasoning);
+        if let Some(details) = delta.get("reasoning_details") {
+            merge_reasoning_details(&mut self.reasoning_details, details);
         }
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            self.content.push_str(content);
-            observer.on_text_delta(content);
+        let reasoning_delta = extract_reasoning_from_object(delta);
+        if !reasoning_delta.is_empty() {
+            self.emit_reasoning(&reasoning_delta, observer);
+        }
+        match delta.get("content") {
+            Some(Value::String(content)) => {
+                self.push_content_str(content, observer);
+            }
+            Some(Value::Array(parts)) => {
+                for part in parts {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("thinking" | "reasoning" | "thought") => {
+                            if let Some(thought) = part
+                                .get("thinking")
+                                .or_else(|| part.get("reasoning"))
+                                .or_else(|| part.get("text"))
+                                .and_then(Value::as_str)
+                            {
+                                self.emit_reasoning(thought, observer);
+                            }
+                        }
+                        _ => {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                self.push_content_str(text, observer);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
         let legacy;
         let items = if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -1460,20 +1734,31 @@ impl ChatStreamState {
         } else {
             &[]
         };
-        for (position, item) in items.iter().enumerate()
-        {
-            let id = item.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+        for (position, item) in items.iter().enumerate() {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
             let index = item
                 .get("index")
                 .and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok())
-                .or_else(|| id.and_then(|id| self.tools.iter().find_map(|(index, call)|
-                    (call.id == id).then_some(*index))))
+                .or_else(|| {
+                    id.and_then(|id| {
+                        self.tools
+                            .iter()
+                            .find_map(|(index, call)| (call.id == id).then_some(*index))
+                    })
+                })
                 // Index-less single-call deltas belong to the same call. Using
                 // tools.len() here created one nameless call per argument chunk.
                 .unwrap_or_else(|| {
-                    if let Some(id) = id && self.tools.get(&position)
-                        .is_some_and(|call| !call.id.is_empty() && call.id != id) {
+                    if let Some(id) = id
+                        && self
+                            .tools
+                            .get(&position)
+                            .is_some_and(|call| !call.id.is_empty() && call.id != id)
+                    {
                         return self.tools.keys().next_back().map_or(0, |index| index + 1);
                     }
                     if id.is_none() && items.len() == 1 && self.tools.len() == 1 {
@@ -1493,7 +1778,9 @@ impl ChatStreamState {
                 }
                 if let Some(arguments) = function.get("arguments").and_then(Value::as_str) {
                     target.arguments.push_str(arguments);
-                } else if let Some(object) = function.get("arguments").filter(|value| value.is_object()) {
+                } else if let Some(object) =
+                    function.get("arguments").filter(|value| value.is_object())
+                {
                     // 部分上游把 arguments 以对象（而非字符串）流式下发。
                     target.arguments.push_str(&object.to_string());
                 }
@@ -1502,7 +1789,27 @@ impl ChatStreamState {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<ModelResponse> {
+    #[cfg(test)]
+    fn finish(self) -> Result<ModelResponse> {
+        self.finish_with_observer(&NoopModelStreamObserver)
+    }
+
+    fn finish_with_observer(mut self, observer: &dyn ModelStreamObserver) -> Result<ModelResponse> {
+        let mut trailing = Vec::new();
+        self.inline_think.finish(&mut trailing);
+        for segment in trailing {
+            match segment {
+                InlineSegment::Text(piece) => self.emit_text(&piece, observer),
+                InlineSegment::Reasoning(piece) => {
+                    self.saw_inline_think = true;
+                    self.emit_reasoning(&piece, observer);
+                }
+            }
+        }
+        self.pending_leading_ws.clear();
+        if self.content.trim().is_empty() {
+            self.content.clear();
+        }
         let tools = std::mem::take(&mut self.tools);
         let mut tool_calls = Vec::new();
         let mut invalid_tool_calls = Vec::new();
@@ -1518,7 +1825,11 @@ impl ChatStreamState {
                 if let Some((name, arguments)) = recover_wrapped_tool_arguments(&call.arguments) {
                     match arguments {
                         Ok(arguments) => {
-                            tool_calls.push(ToolCall { id, name, arguments });
+                            tool_calls.push(ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            });
                             continue;
                         }
                         Err(error) => {
@@ -1561,6 +1872,8 @@ impl ChatStreamState {
         }
         Ok(ModelResponse {
             content: self.content,
+            reasoning: self.reasoning,
+            reasoning_details: self.reasoning_details,
             tool_calls,
             invalid_tool_calls,
             usage: self.usage,
@@ -1616,6 +1929,8 @@ impl CompactionStreamState {
 #[derive(Default)]
 struct ResponsesStreamState {
     content: String,
+    reasoning: String,
+    pending_leading_ws: String,
     tools: BTreeMap<String, PartialToolCall>,
     // Responses argument deltas use item_id (fc_*), while tool results must
     // reference call_id (call_*). They identify the same call, not two calls.
@@ -1627,13 +1942,30 @@ impl ResponsesStreamState {
     fn consume(&mut self, value: &Value, observer: &dyn ModelStreamObserver) -> Result<()> {
         match value.get("type").and_then(Value::as_str) {
             Some("response.output_text.delta") => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    if self.content.is_empty() {
+                        if delta.trim().is_empty() {
+                            self.pending_leading_ws.push_str(delta);
+                            return Ok(());
+                        }
+                        if !self.pending_leading_ws.is_empty() {
+                            let ws = std::mem::take(&mut self.pending_leading_ws);
+                            self.content.push_str(&ws);
+                            observer.on_text_delta(&ws);
+                        }
+                    }
                     self.content.push_str(delta);
                     observer.on_text_delta(delta);
                 }
             }
             Some("response.reasoning_summary_text.delta" | "response.reasoning_text.delta") => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                    && !is_opaque_encrypted_reasoning(delta)
+                {
+                    self.reasoning.push_str(delta);
                     observer.on_reasoning_delta(delta);
                 }
             }
@@ -1762,8 +2094,14 @@ impl ResponsesStreamState {
                 }),
             }
         }
+        self.pending_leading_ws.clear();
+        if self.content.trim().is_empty() {
+            self.content.clear();
+        }
         Ok(ModelResponse {
             content: self.content,
+            reasoning: self.reasoning,
+            reasoning_details: Vec::new(),
             tool_calls,
             invalid_tool_calls,
             usage: self.usage,
@@ -1775,10 +2113,22 @@ impl ResponsesStreamState {
 fn endpoint(base_url: &str, suffix: &str) -> String {
     let base_url = base_url.trim_end_matches('/');
     if base_url.ends_with(suffix) {
-        base_url.to_string()
-    } else {
-        format!("{base_url}/{suffix}")
+        return base_url.to_string();
     }
+    // 只有裸域名（协议+主机+可选端口，不含路径段）才自动补默认版本段（/v1），
+    // 已含自定义路径的网关（如 /api/paas/v4、/openai、/compatible-mode/v1）原样拼接。
+    let after_scheme = base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url);
+    if after_scheme.contains('/') {
+        return format!("{base_url}/{suffix}");
+    }
+    let prefix = match suffix.split('/').next().unwrap_or_default() {
+        "v1beta" => "v1beta",
+        _ => "v1",
+    };
+    format!("{base_url}/{prefix}/{suffix}")
 }
 
 async fn checked_json(response: Response, phase: &'static str) -> Result<Value> {
@@ -1845,6 +2195,20 @@ fn response_request_id(headers: &HeaderMap) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// 上游明确报「messages 结构不对」（例如裸字符串混进 messages 数组）。
+fn is_request_shape_error(lower_body: &str) -> bool {
+    const STRONG: [&str; 3] = [
+        "internally tagged enum",
+        "chatcompletionrequestmessage",
+        "expected a message object",
+    ];
+    if STRONG.iter().any(|needle| lower_body.contains(needle)) {
+        return true;
+    }
+    lower_body.contains("messages[")
+        && (lower_body.contains("invalid type") || lower_body.contains("expected "))
+}
+
 fn safe_http_error_detail(status: u16, body: &str) -> String {
     let lower = body.to_ascii_lowercase();
     let summary = if ["image_url", "input_image", "inline_data", "media_type"]
@@ -1862,6 +2226,8 @@ fn safe_http_error_detail(status: u16, body: &str) -> String {
         || lower.contains("too many tokens")
     {
         "provider context_window_exceeded"
+    } else if is_request_shape_error(&lower) {
+        "provider request body is not valid for this gateway (message shape)"
     } else if status == 429
         || lower.contains("rate limit")
         || lower.contains("tpm")
@@ -1897,11 +2263,11 @@ fn safe_http_error_detail(status: u16, body: &str) -> String {
         Some(code) => format!("{summary} (code={code})"),
         None => summary.to_owned(),
     };
-    // 400/405 时附带响应体摘要，便于定位 ZCode/智谱等代理的具体拒绝原因。
-    if status == 400 || status == 405 {
+    // 400/405/422 附带最多 400 字符的原始响应摘要，便于定位中转网关/代理的具体拒绝原因。
+    if matches!(status, 400 | 405 | 422) {
         let detail = body.trim();
-        let truncated: String = if detail.len() > 220 {
-            detail.chars().take(220).collect()
+        let truncated: String = if detail.len() > 400 {
+            detail.chars().take(400).collect()
         } else {
             detail.to_owned()
         };
@@ -1946,6 +2312,21 @@ fn stream_event_error(phase: &'static str, value: &Value) -> anyhow::Error {
     .into()
 }
 
+/// OpenAI 兼容协议下 user 消息的 content：纯文本走字符串，带图且支持视觉时走多模态数组。
+fn openai_user_content(message: &ChatMessage, supports_vision: bool) -> Value {
+    if !supports_vision || message.images.is_empty() {
+        return Value::String(message.content.clone());
+    }
+    let mut content = vec![json!({"type": "text", "text": message.content})];
+    content.extend(message.images.iter().map(|image| {
+        json!({
+            "type": "image_url",
+            "image_url": {"url": image.data_url()}
+        })
+    }));
+    Value::Array(content)
+}
+
 fn openai_messages(messages: &[ChatMessage], supports_vision: bool) -> Result<Vec<Value>> {
     let mut output = Vec::new();
     for message in messages {
@@ -1954,7 +2335,11 @@ fn openai_messages(messages: &[ChatMessage], supports_vision: bool) -> Result<Ve
         }
         let value = match message.role {
             Role::System => json!({"role": "system", "content": message.content}),
-            Role::User => json!({"role": "user", "content": message.content}),
+            // 必须包装为带 role 字段的完整消息对象，严禁裸字符串/裸数组混入 messages。
+            Role::User => json!({
+                "role": "user",
+                "content": openai_user_content(message, supports_vision),
+            }),
             Role::Assistant => {
                 // 空 assistant 轮（content 与 tool_calls 均为空）不带任何信息，
                 // 部分 OpenAI 兼容端点（如 DeepSeek 官方）会直接 400 拒绝
@@ -1968,6 +2353,14 @@ fn openai_messages(messages: &[ChatMessage], supports_vision: bool) -> Result<Ve
                     "content": if message.content.is_empty() { Value::Null } else { Value::String(message.content.clone()) }
                 });
                 if !message.tool_calls.is_empty() {
+                    if !message.reasoning_details.is_empty() {
+                        value["reasoning_details"] = Value::Array(message.reasoning_details.clone());
+                        if !message.reasoning.is_empty() {
+                            value["reasoning"] = Value::String(message.reasoning.clone());
+                        }
+                    } else if !message.reasoning.is_empty() {
+                        value["reasoning_content"] = Value::String(message.reasoning.clone());
+                    }
                     value["tool_calls"] = Value::Array(
                         message
                             .tool_calls
@@ -2024,6 +2417,22 @@ fn responses_input(messages: &[ChatMessage], supports_vision: bool) -> Result<Ve
             continue;
         }
         match message.role {
+            Role::User if supports_vision && !message.images.is_empty() => {
+                let mut items = vec![json!({
+                    "type": "input_text",
+                    "text": message.content
+                })];
+                items.extend(message.images.iter().map(|image| {
+                    json!({
+                        "type": "input_image",
+                        "image_url": image.data_url()
+                    })
+                }));
+                input.push(json!({
+                    "role": "user",
+                    "content": Value::Array(items)
+                }));
+            }
             Role::System | Role::User => input.push(json!({
                 "role": role_name(message.role),
                 "content": message.content
@@ -2102,6 +2511,20 @@ fn anthropic_messages(
         }
         match message.role {
             Role::System => system.push(message.content.clone()),
+            Role::User if supports_vision && !message.images.is_empty() => {
+                let mut blocks = vec![json!({"type": "text", "text": message.content})];
+                blocks.extend(message.images.iter().map(|image| {
+                    json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data
+                        }
+                    })
+                }));
+                output.push(json!({"role": "user", "content": blocks}));
+            }
             Role::User => output.push(json!({"role": "user", "content": message.content})),
             Role::Assistant => {
                 // 空 assistant 轮（content 与 tool_calls 均为空）不带信息，跳过。
@@ -2166,6 +2589,18 @@ fn gemini_messages(
         }
         match message.role {
             Role::System => system.push(message.content.clone()),
+            Role::User if supports_vision && !message.images.is_empty() => {
+                let mut parts = vec![json!({"text": message.content})];
+                parts.extend(message.images.iter().map(|image| {
+                    json!({
+                        "inlineData": {
+                            "mimeType": image.media_type,
+                            "data": image.data
+                        }
+                    })
+                }));
+                output.push(json!({"role": "user", "parts": parts}));
+            }
             Role::User => output.push(json!({
                 "role": "user",
                 "parts": [{"text": message.content}]
@@ -2386,15 +2821,358 @@ fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string field `{key}`"))
 }
 
-fn text_content(value: Option<&Value>) -> String {
+enum InlineSegment {
+    Text(String),
+    Reasoning(String),
+}
+
+const THINK_TAGS: [(&str, &str); 3] = [
+    ("<think>", "</think>"),
+    ("<thinking>", "</thinking>"),
+    ("<thought>", "</thought>"),
+];
+
+fn starts_with_ascii_ci(haystack: &str, needle: &str) -> bool {
+    haystack.len() >= needle.len()
+        && haystack.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+}
+
+fn is_ascii_ci_prefix_of(candidate: &str, full: &str) -> bool {
+    !candidate.is_empty()
+        && candidate.len() < full.len()
+        && full.as_bytes()[..candidate.len()].eq_ignore_ascii_case(candidate.as_bytes())
+}
+
+#[derive(Default)]
+struct InlineThinkParser {
+    in_think: bool,
+    active_close_tag: &'static str,
+    pending: String,
+}
+
+impl InlineThinkParser {
+    fn push(&mut self, chunk: &str, out: &mut Vec<InlineSegment>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.push_str(chunk);
+        loop {
+            if !self.in_think {
+                let Some(lt) = self.pending.find('<') else {
+                    if !self.pending.is_empty() {
+                        out.push(InlineSegment::Text(std::mem::take(&mut self.pending)));
+                    }
+                    break;
+                };
+                if lt > 0 {
+                    let prefix: String = self.pending.drain(..lt).collect();
+                    out.push(InlineSegment::Text(prefix));
+                }
+                if let Some((open, close)) = THINK_TAGS
+                    .iter()
+                    .copied()
+                    .find(|(open, _)| starts_with_ascii_ci(&self.pending, open))
+                {
+                    self.pending.drain(..open.len());
+                    self.in_think = true;
+                    self.active_close_tag = close;
+                    continue;
+                }
+                if THINK_TAGS
+                    .iter()
+                    .any(|(open, _)| is_ascii_ci_prefix_of(&self.pending, open))
+                {
+                    break;
+                }
+                let ch: String = self.pending.drain(..1).collect();
+                out.push(InlineSegment::Text(ch));
+            } else {
+                let close = self.active_close_tag;
+                let Some(lt) = self.pending.find('<') else {
+                    if !self.pending.is_empty() {
+                        out.push(InlineSegment::Reasoning(std::mem::take(&mut self.pending)));
+                    }
+                    break;
+                };
+                if lt > 0 {
+                    let prefix: String = self.pending.drain(..lt).collect();
+                    out.push(InlineSegment::Reasoning(prefix));
+                }
+                if starts_with_ascii_ci(&self.pending, close) {
+                    self.pending.drain(..close.len());
+                    self.in_think = false;
+                    self.active_close_tag = "";
+                    continue;
+                }
+                if is_ascii_ci_prefix_of(&self.pending, close) {
+                    break;
+                }
+                let ch: String = self.pending.drain(..1).collect();
+                out.push(InlineSegment::Reasoning(ch));
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut Vec<InlineSegment>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let rest = std::mem::take(&mut self.pending);
+        if self.in_think {
+            out.push(InlineSegment::Reasoning(rest));
+        } else {
+            out.push(InlineSegment::Text(rest));
+        }
+    }
+}
+
+fn split_inline_thinking(input: &str) -> (String, String) {
+    if input.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut parser = InlineThinkParser::default();
+    let mut segments = Vec::new();
+    parser.push(input, &mut segments);
+    parser.finish(&mut segments);
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut saw_think = false;
+    for segment in segments {
+        match segment {
+            InlineSegment::Text(piece) => text.push_str(&piece),
+            InlineSegment::Reasoning(piece) => {
+                saw_think = true;
+                append_reasoning_segment(&mut reasoning, &piece);
+            }
+        }
+    }
+    if saw_think {
+        let trimmed = text.trim_start_matches(['\r', '\n']);
+        if trimmed.len() != text.len() {
+            text = trimmed.to_owned();
+        }
+    }
+    (text, reasoning)
+}
+
+/// Detect opaque encrypted reasoning signatures/ciphertext blobs that gateways
+/// occasionally place directly inside `reasoning` / `reasoning_content`
+/// (e.g. `rt1.0.<base64...>` from subq-savant or OpenRouter encrypted payloads).
+fn is_opaque_encrypted_reasoning(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || !trimmed.is_ascii() {
+        return false;
+    }
+    let token_safe = trimmed.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'+' | b'/' | b'=' | b'-' | b'_' | b'.' | b':' | b'~')
+    });
+    if !token_safe || trimmed.contains("://") {
+        return false;
+    }
+    if trimmed.len() >= 32
+        && (trimmed.starts_with("rt1.")
+            || trimmed.starts_with("rt2.")
+            || trimmed.starts_with("gwst")
+            || trimmed.starts_with("enc_")
+            || trimmed.starts_with("gAAAA"))
+    {
+        return true;
+    }
+    if trimmed.len() >= 96 && !trimmed.starts_with('/') {
+        let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+        if has_upper && has_lower && has_digit {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_reasoning_segment(target: &mut String, piece: &str) {
+    if piece.is_empty() || is_opaque_encrypted_reasoning(piece) {
+        return;
+    }
+    target.push_str(piece);
+}
+
+fn extract_reasoning_details_text(details: &Value) -> String {
+    let Some(items) = details.as_array() else {
+        return String::new();
+    };
+    let mut output = String::new();
+    for item in items {
+        let kind = item.get("type").and_then(Value::as_str);
+        if kind == Some("reasoning.encrypted") {
+            continue;
+        }
+        if item.get("data").is_some()
+            && item.get("text").is_none()
+            && item.get("summary").is_none()
+        {
+            continue;
+        }
+        let text = match kind {
+            Some("reasoning.summary") => item
+                .get("summary")
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str),
+            _ => item
+                .get("text")
+                .or_else(|| item.get("summary"))
+                .and_then(Value::as_str),
+        };
+        if let Some(text) = text {
+            append_reasoning_segment(&mut output, text);
+        }
+    }
+    output
+}
+
+fn extract_reasoning_details_raw(obj: &Value) -> Vec<Value> {
+    obj.get("reasoning_details")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn extract_reasoning_from_object(obj: &Value) -> String {
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = obj.get(key).and_then(Value::as_str)
+            && !text.is_empty()
+            && !is_opaque_encrypted_reasoning(text)
+        {
+            return text.to_owned();
+        }
+    }
+    if let Some(details) = obj.get("reasoning_details") {
+        return extract_reasoning_details_text(details);
+    }
+    String::new()
+}
+
+fn merge_reasoning_details(acc: &mut Vec<Value>, incoming: &Value) {
+    let Some(items) = incoming.as_array() else {
+        return;
+    };
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let item_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        let item_index = obj.get("index").and_then(Value::as_u64);
+        let item_id = obj.get("id").and_then(Value::as_str);
+
+        let existing = acc.iter_mut().find(|candidate| {
+            let Some(cand_obj) = candidate.as_object() else {
+                return false;
+            };
+            let cand_type = cand_obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let cand_index = cand_obj.get("index").and_then(Value::as_u64);
+            let cand_id = cand_obj.get("id").and_then(Value::as_str);
+            if cand_type != item_type || cand_index != item_index {
+                return false;
+            }
+            match (cand_id, item_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+        });
+
+        if let Some(target_map) = existing.and_then(Value::as_object_mut) {
+            match item_type {
+                "reasoning.text" => {
+                    if let Some(new_text) = obj.get("text").and_then(Value::as_str) {
+                        let mut merged = target_map
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        merged.push_str(new_text);
+                        target_map.insert("text".into(), Value::String(merged));
+                    }
+                }
+                "reasoning.summary" => {
+                    if let Some(new_summary) = obj.get("summary").and_then(Value::as_str) {
+                        let mut merged = target_map
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        merged.push_str(new_summary);
+                        target_map.insert("summary".into(), Value::String(merged));
+                    }
+                }
+                "reasoning.encrypted" => {
+                    if let Some(new_data) = obj.get("data").and_then(Value::as_str) {
+                        let prev = target_map
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        if new_data != prev {
+                            let merged = if new_data.starts_with(prev) {
+                                new_data.to_owned()
+                            } else {
+                                format!("{prev}{new_data}")
+                            };
+                            target_map.insert("data".into(), Value::String(merged));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(new_text) = obj.get("text").and_then(Value::as_str) {
+                        let mut merged = target_map
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        merged.push_str(new_text);
+                        target_map.insert("text".into(), Value::String(merged));
+                    }
+                }
+            }
+            for meta_key in ["id", "format", "signature"] {
+                if let Some(val) = obj.get(meta_key)
+                    && !val.is_null()
+                {
+                    target_map.insert(meta_key.into(), val.clone());
+                }
+            }
+        } else {
+            acc.push(item.clone());
+        }
+    }
+}
+
+fn extract_content_parts(value: Option<&Value>) -> (String, String) {
     match value {
-        Some(Value::String(value)) => value.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
-        _ => String::new(),
+        Some(Value::String(text)) => (text.clone(), String::new()),
+        Some(Value::Array(parts)) => {
+            let mut text = String::new();
+            let mut reasoning = String::new();
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("thinking" | "reasoning" | "thought") => {
+                        if let Some(thought) = part
+                            .get("thinking")
+                            .or_else(|| part.get("reasoning"))
+                            .or_else(|| part.get("text"))
+                            .and_then(Value::as_str)
+                        {
+                            append_reasoning_segment(&mut reasoning, thought);
+                        }
+                    }
+                    _ => {
+                        if let Some(piece) = part.get("text").and_then(Value::as_str) {
+                            text.push_str(piece);
+                        }
+                    }
+                }
+            }
+            (text, reasoning)
+        }
+        _ => (String::new(), String::new()),
     }
 }
 
@@ -2880,6 +3658,120 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_resolver_handles_non_v1_version_segments() {
+        assert_eq!(
+            endpoint("https://api.openai.com", "chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://open.bigmodel.cn/api/paas/v4", "chat/completions"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.longcat.chat/openai", "chat/completions"),
+            "https://api.longcat.chat/openai/chat/completions"
+        );
+    }
+
+    #[test]
+    fn request_shape_errors_are_classified_separately() {
+        let upstream = r#"{"error":{"message":"Failed to deserialize the JSON body into the target type: messages[1]: invalid type: string \"你好\", expected internally tagged enum ChatCompletionRequestMessage","type":"invalid_request_error","code":"invalid_request_error"}}"#;
+        let detail = safe_http_error_detail(422, upstream);
+        assert!(detail.contains("message shape"), "actual: {detail}");
+        assert!(detail.contains("messages[1]"), "422 must include snippet: {detail}");
+
+        let other = r#"{"error":{"message":"Unsupported parameter: reasoning_effort"}}"#;
+        let detail = safe_http_error_detail(422, other);
+        assert!(!detail.contains("message shape"), "false positive: {detail}");
+        assert!(detail.contains("reasoning_effort"), "422 snippet missing: {detail}");
+    }
+
+    #[test]
+    fn openai_messages_are_always_tagged_objects() {
+        let history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("你好"),
+            ChatMessage::assistant("hi", Vec::new()),
+        ];
+        for supports_vision in [false, true] {
+            let rendered = openai_messages(&history, supports_vision).expect("render messages");
+            assert_eq!(rendered.len(), 3);
+            for (index, message) in rendered.iter().enumerate() {
+                assert!(message.is_object(), "messages[{index}] must be object: {message}");
+                assert!(
+                    message.get("role").and_then(Value::as_str).is_some(),
+                    "messages[{index}] missing role: {message}"
+                );
+            }
+            assert_eq!(rendered[1]["role"], "user");
+            assert_eq!(rendered[1]["content"], "你好");
+        }
+    }
+
+    #[test]
+    fn request_body_survives_strict_tagged_deserialization() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "role", rename_all = "lowercase")]
+        #[allow(dead_code)]
+        enum TaggedMessage {
+            System { content: Value },
+            User { content: Value },
+            Assistant {
+                #[serde(default)]
+                content: Value,
+                #[serde(default)]
+                tool_calls: Option<Value>,
+            },
+            Tool {
+                content: Value,
+                tool_call_id: String,
+            },
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct StrictBody {
+            model: String,
+            messages: Vec<TaggedMessage>,
+        }
+        let call = ToolCall {
+            id: "call-1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "README.md"}),
+        };
+        let mut user_with_image = ChatMessage::user("这张图里是什么");
+        user_with_image.images.push(coomi_engine::ImageContent {
+            media_type: "image/png".into(),
+            data: "BASE64".into(),
+        });
+        let history = vec![
+            ChatMessage::system("你是一个助手"),
+            ChatMessage::user("你好"),
+            ChatMessage::assistant("在的", Vec::new()),
+            ChatMessage::user("看看这个文件"),
+            ChatMessage::assistant("", vec![call]),
+            ChatMessage::tool("call-1", "file content"),
+            ChatMessage::internal_user("继续"),
+            user_with_image,
+            ChatMessage::assistant("这是一张截图", Vec::new()),
+        ];
+        for supports_vision in [false, true] {
+            let body = json!({
+                "model": "strict-gateway-model",
+                "messages": openai_messages(&history, supports_vision).expect("render"),
+                "stream": true,
+            });
+            serde_json::from_value::<StrictBody>(body.clone()).unwrap_or_else(|error| {
+                panic!("supports_vision={supports_vision} rejected by strict gateway: {error}\n{body}")
+            });
+        }
+        let buggy = json!({
+            "model": "strict-gateway-model",
+            "messages": [{"role": "system", "content": "sys"}, "你好"],
+        });
+        assert!(serde_json::from_value::<StrictBody>(buggy).is_err());
+    }
+
+    #[test]
     fn native_web_search_replaces_the_local_function_for_responses() {
         let tools = vec![
             coomi_engine::ToolSpec {
@@ -3082,5 +3974,440 @@ mod tests {
         assert_eq!(input.last(), Some(&json!({"type": "compaction_trigger"})));
         assert_eq!(body["parallel_tool_calls"], true);
         assert_eq!(body["tools"][0]["name"], "read_file");
+    }
+
+    #[test]
+    fn renders_user_images_across_all_four_protocols() {
+        let mut user = ChatMessage::user("请分析这张截图");
+        user.images.push(coomi_engine::ImageContent {
+            media_type: "image/png".into(),
+            data: "USERIMG".into(),
+        });
+        let history = vec![user];
+
+        let chat = openai_messages(&history, true).expect("OpenAI Chat");
+        assert_eq!(chat[0]["role"], "user");
+        assert_eq!(chat[0]["content"][0]["type"], "text");
+        assert_eq!(chat[0]["content"][0]["text"], "请分析这张截图");
+        assert_eq!(chat[0]["content"][1]["type"], "image_url");
+        assert_eq!(
+            chat[0]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,USERIMG"
+        );
+
+        let responses = responses_input(&history, true).expect("OpenAI Responses");
+        assert_eq!(responses[0]["role"], "user");
+        assert_eq!(responses[0]["content"][0]["type"], "input_text");
+        assert_eq!(responses[0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            responses[0]["content"][1]["image_url"],
+            "data:image/png;base64,USERIMG"
+        );
+
+        let (_, anthropic) = anthropic_messages(&history, true).expect("Anthropic");
+        assert_eq!(anthropic[0]["role"], "user");
+        assert_eq!(anthropic[0]["content"][0]["type"], "text");
+        assert_eq!(anthropic[0]["content"][1]["type"], "image");
+        assert_eq!(anthropic[0]["content"][1]["source"]["data"], "USERIMG");
+
+        let (_, gemini) = gemini_messages(&history, true).expect("Gemini");
+        assert_eq!(gemini[0]["role"], "user");
+        assert_eq!(gemini[0]["parts"][0]["text"], "请分析这张截图");
+        assert_eq!(gemini[0]["parts"][1]["inlineData"]["mimeType"], "image/png");
+        assert_eq!(gemini[0]["parts"][1]["inlineData"]["data"], "USERIMG");
+
+        // When supports_vision is false, user images must be omitted cleanly across all 4 protocols
+        let chat_plain = openai_messages(&history, false).expect("OpenAI plain");
+        assert_eq!(chat_plain[0]["content"], "请分析这张截图");
+        let resp_plain = responses_input(&history, false).expect("Responses plain");
+        assert_eq!(resp_plain[0]["content"], "请分析这张截图");
+        let (_, anth_plain) = anthropic_messages(&history, false).expect("Anthropic plain");
+        assert_eq!(anth_plain[0]["content"], "请分析这张截图");
+        let (_, gem_plain) = gemini_messages(&history, false).expect("Gemini plain");
+        assert_eq!(gem_plain[0]["parts"].as_array().expect("parts").len(), 1);
+    }
+
+    #[derive(Default)]
+    struct RecordingStream {
+        text: std::sync::Mutex<Vec<String>>,
+        reasoning: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ModelStreamObserver for RecordingStream {
+        fn on_text_delta(&self, delta: &str) {
+            self.text.lock().expect("text lock").push(delta.to_owned());
+        }
+
+        fn on_reasoning_delta(&self, delta: &str) {
+            self.reasoning
+                .lock()
+                .expect("reasoning lock")
+                .push(delta.to_owned());
+        }
+    }
+
+    #[test]
+    fn crux_alpha_empty_content_frames_do_not_emit_text_or_split_reasoning() {
+        let obs = RecordingStream::default();
+        let mut state = ChatStreamState::default();
+        for frame in [
+            json!({"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":"We"}}]}),
+            json!({"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":" need to inspect"}}]}),
+            json!({"choices":[{"delta":{"role":"assistant","content":"","reasoning_content":" the file."}}]}),
+            json!({"choices":[{"delta":{"role":"assistant","content":"","tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}]}),
+        ] {
+            state.consume(&frame, &obs).expect("consume crux frame");
+        }
+        let resp = state.finish_with_observer(&obs).expect("finish");
+        assert!(obs.text.lock().expect("text").is_empty(), "empty content frames must emit zero text deltas");
+        assert_eq!(obs.reasoning.lock().expect("reasoning").concat(), "We need to inspect the file.");
+        assert_eq!(resp.content, "");
+        assert_eq!(resp.reasoning, "We need to inspect the file.");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "read_file");
+    }
+
+    #[test]
+    fn subq_savant_encrypted_reasoning_blob_is_filtered_from_display() {
+        let obs = RecordingStream::default();
+        let mut state = ChatStreamState::default();
+        let opaque = "rt1.0.QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5";
+        for frame in [
+            json!({"choices":[{"delta":{"role":"assistant","content":""}}]}),
+            json!({"choices":[{"delta":{"content":"42"}}]}),
+            json!({"choices":[{"delta":{"reasoning": opaque, "reasoning_details":[{"type":"reasoning.encrypted","data": opaque,"id":"enc_1","index":0}]}}]}),
+        ] {
+            state.consume(&frame, &obs).expect("consume subq frame");
+        }
+        let resp = state.finish_with_observer(&obs).expect("finish");
+        assert!(obs.reasoning.lock().expect("reasoning").is_empty(), "encrypted blob must never be displayed");
+        assert_eq!(resp.reasoning, "");
+        assert_eq!(resp.content, "42");
+        assert_eq!(resp.reasoning_details.len(), 1);
+        assert_eq!(resp.reasoning_details[0]["type"], "reasoning.encrypted");
+    }
+
+    #[test]
+    fn glyph_cluster_reasoning_details_extracts_readable_without_duplicating_or_leaking_encrypted() {
+        let obs = RecordingStream::default();
+        let mut state = ChatStreamState::default();
+        // Frame 1: only reasoning_details (no top-level reasoning)
+        state.consume(&json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.text","text":"First ","index":0},
+            {"type":"reasoning.encrypted","data":"rt1.0.SecretPayload1234567890abcdefghijklmnop","id":"e1","index":1}
+        ]}}]}), &obs).expect("frame 1");
+        // Frame 2: both reasoning and reasoning_details mirror the same text
+        state.consume(&json!({"choices":[{"delta":{
+            "reasoning":"step.",
+            "reasoning_details":[{"type":"reasoning.text","text":"step.","index":0}]
+        }}]}), &obs).expect("frame 2");
+        // Frame 3: reasoning.summary only
+        state.consume(&json!({"choices":[{"delta":{"reasoning_details":[
+            {"type":"reasoning.summary","summary":" Summary.","index":2}
+        ]}}]}), &obs).expect("frame 3");
+        let resp = state.finish_with_observer(&obs).expect("finish");
+        assert_eq!(resp.reasoning, "First step. Summary.");
+        assert_eq!(obs.reasoning.lock().expect("reasoning").concat(), "First step. Summary.");
+        assert!(!resp.reasoning.contains("SecretPayload"));
+        // Merged reasoning_details preserves all 3 items (text concatenated + encrypted + summary)
+        assert_eq!(resp.reasoning_details.len(), 3);
+        assert_eq!(resp.reasoning_details[0]["text"], "First step.");
+        assert_eq!(resp.reasoning_details[1]["type"], "reasoning.encrypted");
+        assert_eq!(resp.reasoning_details[2]["summary"], " Summary.");
+    }
+
+    #[test]
+    fn chat_stream_splits_cross_chunk_inline_think_tags_and_array_content() {
+        let obs = RecordingStream::default();
+        let mut state = ChatStreamState::default();
+        for chunk in ["<th", "ink>思考中：3 < 5", "</th", "ink>\n\n你好 <div>世界</div>"] {
+            state
+                .consume(&json!({"choices":[{"delta":{"content": chunk}}]}), &obs)
+                .expect("consume think chunk");
+        }
+        // Array-typed delta.content with thinking + text parts
+        state
+            .consume(
+                &json!({"choices":[{"delta":{"content":[
+                    {"type":"thinking","thinking":"补充思考"},
+                    {"type":"text","text":"！"}
+                ]}}]}),
+                &obs,
+            )
+            .expect("consume array content");
+        let resp = state.finish_with_observer(&obs).expect("finish");
+        assert_eq!(resp.reasoning, "思考中：3 < 5补充思考");
+        assert_eq!(resp.content, "你好 <div>世界</div>！");
+        assert_eq!(obs.text.lock().expect("text").concat(), "你好 <div>世界</div>！");
+    }
+
+    #[test]
+    fn openai_messages_echoes_reasoning_for_active_tool_calls_only() {
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a.txt"}),
+        };
+        let mut beam_asst = ChatMessage::assistant("", vec![call.clone()]);
+        beam_asst.reasoning = "Check file first".into();
+        beam_asst.reasoning_details = vec![
+            json!({"type":"reasoning.text","text":"Check file first","index":0}),
+            json!({"type":"reasoning.encrypted","data":"rt1.0.opaque","index":1}),
+        ];
+        let mut deepseek_asst = ChatMessage::assistant("", vec![call]);
+        deepseek_asst.reasoning = "DeepSeek thought".into();
+
+        let rendered = openai_messages(&[beam_asst, deepseek_asst], false).expect("render");
+        assert_eq!(rendered[0]["reasoning"], "Check file first");
+        assert_eq!(rendered[0]["reasoning_details"][1]["type"], "reasoning.encrypted");
+        assert!(rendered[0].get("reasoning_content").is_none());
+
+        assert_eq!(rendered[1]["reasoning_content"], "DeepSeek thought");
+        assert!(rendered[1].get("reasoning_details").is_none());
+    }
+
+    #[tokio::test]
+    async fn fallback_strips_message_reasoning_fields_on_strict_400_gateway() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // Attempt 1: reject message-level reasoning_details with 400
+            let (mut s1, _) = listener.accept().await.expect("accept 1");
+            let mut buf1 = vec![0_u8; 16_384];
+            let n1 = s1.read(&mut buf1).await.expect("read 1");
+            let req1 = String::from_utf8_lossy(&buf1[..n1]);
+            assert!(req1.contains("reasoning_details"));
+            let err_body = r#"{"error":{"message":"messages[1]: unknown field `reasoning_details`"}}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err_body.len(),
+                    err_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write 1");
+
+            // Attempt 2: reasoning_details stripped, tools preserved -> 200 OK
+            let (mut s2, _) = listener.accept().await.expect("accept 2");
+            let mut buf2 = vec![0_u8; 16_384];
+            let n2 = s2.read(&mut buf2).await.expect("read 2");
+            let req2 = String::from_utf8_lossy(&buf2[..n2]);
+            assert!(!req2.contains("reasoning_details"));
+            assert!(!req2.contains("reasoning_content"));
+            assert!(req2.contains("read_file"));
+            let ok_body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok_body.len(),
+                    ok_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write 2");
+        });
+
+        let provider = HttpModelProvider::new(ProviderConfig {
+            id: "strict".into(),
+            kind: ProviderKind::OpenAiCompatible,
+            display: "Strict".into(),
+            api_key: "k".into(),
+            api_keys: Vec::new(),
+            base_url: format!("http://{address}/v1"),
+            model: "m".into(),
+            fast_model: None,
+            models: vec!["m".into()],
+            model_context_windows: BTreeMap::new(),
+            model_vision_support: BTreeMap::new(),
+            model_parameters: BTreeMap::new(),
+            capabilities: ModelCapabilities::default(),
+            remote_compaction_mode: RemoteCompactionMode::default(),
+            extra_headers: BTreeMap::new(),
+            deepseek_thinking_enabled: true,
+            deepseek_search_enabled: false,
+        })
+        .expect("provider");
+
+        let mut asst = ChatMessage::assistant(
+            "",
+            vec![ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "a.txt"}),
+            }],
+        );
+        asst.reasoning = "thinking".into();
+        asst.reasoning_details = vec![json!({"type":"reasoning.text","text":"thinking","index":0})];
+
+        let resp = provider
+            .complete(ModelRequest {
+                model: "m".into(),
+                messages: vec![
+                    ChatMessage::user("hi"),
+                    asst,
+                    ChatMessage::tool("call_1", "done"),
+                ],
+                tools: vec![coomi_engine::ToolSpec {
+                    name: "read_file".into(),
+                    description: "read".into(),
+                    parameters: json!({"type": "object"}),
+                }],
+                reasoning_effort: None,
+                session_id: None,
+                search_enabled: false,
+                thinking_enabled: true,
+            })
+            .await
+            .expect("fallback succeeds");
+        server.await.expect("server join");
+        assert_eq!(resp.content, "ok");
+    }
+
+    #[tokio::test]
+    async fn non_streaming_anthropic_and_gemini_extract_reasoning_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            // Request 1: Anthropic
+            let (mut s1, _) = listener.accept().await.expect("accept 1");
+            let mut buf = [0_u8; 8192];
+            let _ = s1.read(&mut buf).await.expect("read 1");
+            let anth_body = json!({
+                "content": [
+                    {"type": "thinking", "thinking": "Anthropic thought"},
+                    {"type": "redacted_thinking", "data": "rt1.0.opaque123456789012345678901234567890"},
+                    {"type": "text", "text": "Final Claude answer"}
+                ],
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            })
+            .to_string();
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    anth_body.len(),
+                    anth_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write 1");
+
+            // Request 2: Gemini
+            let (mut s2, _) = listener.accept().await.expect("accept 2");
+            let _ = s2.read(&mut buf).await.expect("read 2");
+            let gem_body = json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "Gemini hidden thought", "thought": true},
+                            {"text": "Visible Gemini answer"}
+                        ]
+                    }
+                }],
+                "usageMetadata": {"promptTokenCount": 8, "candidatesTokenCount": 4}
+            })
+            .to_string();
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    gem_body.len(),
+                    gem_body
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("write 2");
+        });
+
+        let anth = HttpModelProvider::new(ProviderConfig {
+            id: "anth".into(),
+            kind: ProviderKind::AnthropicMessages,
+            display: "Anthropic".into(),
+            api_key: "k".into(),
+            api_keys: Vec::new(),
+            base_url: format!("http://{address}/v1"),
+            model: "claude".into(),
+            fast_model: None,
+            models: vec!["claude".into()],
+            model_context_windows: BTreeMap::new(),
+            model_vision_support: BTreeMap::new(),
+            model_parameters: BTreeMap::new(),
+            capabilities: ModelCapabilities::default(),
+            remote_compaction_mode: RemoteCompactionMode::default(),
+            extra_headers: BTreeMap::new(),
+            deepseek_thinking_enabled: true,
+            deepseek_search_enabled: false,
+        })
+        .expect("anth provider");
+        let obs1 = RecordingStream::default();
+        let r1 = anth
+            .complete_stream(
+                ModelRequest {
+                    model: "claude".into(),
+                    messages: vec![ChatMessage::user("hi")],
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    session_id: None,
+                    search_enabled: false,
+                    thinking_enabled: true,
+                },
+                &obs1,
+            )
+            .await
+            .expect("anth response");
+        assert_eq!(r1.reasoning, "Anthropic thought");
+        assert_eq!(r1.content, "Final Claude answer");
+        assert_eq!(obs1.reasoning.lock().expect("r1").concat(), "Anthropic thought");
+
+        let gem = HttpModelProvider::new(ProviderConfig {
+            id: "gem".into(),
+            kind: ProviderKind::GeminiNative,
+            display: "Gemini".into(),
+            api_key: "k".into(),
+            api_keys: Vec::new(),
+            base_url: format!("http://{address}/v1beta"),
+            model: "gemini".into(),
+            fast_model: None,
+            models: vec!["gemini".into()],
+            model_context_windows: BTreeMap::new(),
+            model_vision_support: BTreeMap::new(),
+            model_parameters: BTreeMap::new(),
+            capabilities: ModelCapabilities::default(),
+            remote_compaction_mode: RemoteCompactionMode::default(),
+            extra_headers: BTreeMap::new(),
+            deepseek_thinking_enabled: true,
+            deepseek_search_enabled: false,
+        })
+        .expect("gem provider");
+        let obs2 = RecordingStream::default();
+        let r2 = gem
+            .complete_stream(
+                ModelRequest {
+                    model: "gemini".into(),
+                    messages: vec![ChatMessage::user("hi")],
+                    tools: Vec::new(),
+                    reasoning_effort: None,
+                    session_id: None,
+                    search_enabled: false,
+                    thinking_enabled: true,
+                },
+                &obs2,
+            )
+            .await
+            .expect("gem response");
+        assert_eq!(r2.reasoning, "Gemini hidden thought");
+        assert_eq!(r2.content, "Visible Gemini answer");
+        assert_eq!(obs2.reasoning.lock().expect("r2").concat(), "Gemini hidden thought");
+
+        server.await.expect("server join");
     }
 }

@@ -142,7 +142,7 @@ public class CoomiService extends Service {
             }
         });
     }
-    @Override public int onStartCommand(Intent intent, int flags, int startId) { return START_STICKY; }
+    @Override public int onStartCommand(Intent intent, int flags, int startId) { return START_NOT_STICKY; }
 
     @Override
     public void onDestroy() {
@@ -419,13 +419,13 @@ public class CoomiService extends Service {
         });
     }
 
-    /** 引擎启动失败自动入队一条 startup_failure 反馈（去重，用户可在诊断页授权补传）。 */
+    /** 引擎启动失败时弹出显式询问窗口，仅在用户确认后才单次上报。 */
     private void reportStartupFailureIfNeeded(CommandResult result) {
         if (result == null || result.success) return;
         try {
-            FeedbackManager.enqueueNativeError(this, "startup_failure",
-                "引擎启动失败", result.stderr == null || result.stderr.isEmpty() ? result.stdout : result.stderr,
-                FeedbackManager.engineLogTail());
+            String reason = (result.stderr == null || result.stderr.isEmpty()) ? result.stdout : result.stderr;
+            FeedbackManager.promptErrorReport(this, "startup_failure",
+                "引擎启动失败", reason, true, false);
         } catch (Exception ignored) {
         }
     }
@@ -530,7 +530,7 @@ public class CoomiService extends Service {
         long deadline = android.os.SystemClock.elapsedRealtime() + ENGINE_START_WAIT_MS;
         while (!mDestroyed && !Thread.currentThread().isInterrupted()
                 && android.os.SystemClock.elapsedRealtime() < deadline) {
-            if (mEngineProcess != process || !process.isAlive()) return false;
+            if (mEngineProcess != process || !CoomiProcessRunner.isAliveCompat(process)) return false;
             if (checkHealth(port)) return true;
             try { Thread.sleep(ENGINE_HEALTH_POLL_MS); }
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return false; }
@@ -554,7 +554,7 @@ public class CoomiService extends Service {
         try {
             if (mDestroyed || Thread.currentThread().isInterrupted()) return new CommandResult(false, "", "引擎启动已取消", -1);
             if (!engineMatchesApk()) stopEngineSync();
-            if (mEngineProcess != null && mEngineProcess.isAlive()) {
+            if (mEngineProcess != null && CoomiProcessRunner.isAliveCompat(mEngineProcess)) {
                 if (checkHealth(mEnginePort)) {
                     mIsEngineRunning = true;
                     return new CommandResult(true, "already running", "", 0);
@@ -591,7 +591,6 @@ public class CoomiService extends Service {
                     mIsEngineRunning = true;
                     startBundledRuntimeInstallWhenReady(process, port, token);
                     reportDailyActive();
-                    new Thread(() -> FeedbackManager.flushOutbox(CoomiService.this), "coomi-feedback-flush").start();
                     new Thread(() -> {
                         try { Logger.logInfo(LOG_TAG, "coomi-rs exited with code " + process.waitFor()); }
                         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
@@ -600,7 +599,7 @@ public class CoomiService extends Service {
                     return new CommandResult(true, "Engine healthy on port " + port, "", 0);
                 }
                 lastFailure = "引擎启动失败（" + attempt + "/2）："
-                    + (process.isAlive() ? "健康检查超时" : "进程已退出") + "\n" + readEngineLogTail(60);
+                    + (CoomiProcessRunner.isAliveCompat(process) ? "健康检查超时" : "进程已退出") + "\n" + readEngineLogTail(60);
                 stopEngineSync();
                 mIsEngineStarting = true;
             }
@@ -720,7 +719,7 @@ public class CoomiService extends Service {
         Thread installThread = new Thread(() -> {
             for (int attempt = 0; attempt < 180; attempt++) {
                 if (Thread.currentThread().isInterrupted() || mDestroyed
-                    || mEngineProcess != process || !process.isAlive()) return;
+                    || mEngineProcess != process || !CoomiProcessRunner.isAliveCompat(process)) return;
                 if (checkHealth(port)) break;
                 try {
                     Thread.sleep(500);
@@ -730,7 +729,7 @@ public class CoomiService extends Service {
                 }
             }
             if (Thread.currentThread().isInterrupted() || mDestroyed
-                || mEngineProcess != process || !process.isAlive()) return;
+                || mEngineProcess != process || !CoomiProcessRunner.isAliveCompat(process)) return;
             if (!checkHealth(port)) {
                 Logger.logError(LOG_TAG, "Runtime V2 auto-install skipped because the engine did not become healthy");
                 return;
@@ -779,10 +778,10 @@ public class CoomiService extends Service {
         Process process = mEngineProcess;
         if (process != null) {
             process.destroy();
-            try { process.waitFor(5, TimeUnit.SECONDS); } catch (InterruptedException e) {
+            try { CoomiProcessRunner.waitForCompat(process, 5, TimeUnit.SECONDS); } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
-            if (process.isAlive()) process.destroyForcibly();
+            if (CoomiProcessRunner.isAliveCompat(process)) CoomiProcessRunner.destroyForciblyCompat(process);
         }
         purgeOwnedEngines();
         mEngineProcess = null;
@@ -845,7 +844,7 @@ public class CoomiService extends Service {
                 callback.accept(new CommandResult(true, "starting", "", 0));
                 return;
             }
-            boolean alive = mIsEngineRunning && mEngineProcess != null && mEngineProcess.isAlive();
+            boolean alive = mIsEngineRunning && mEngineProcess != null && CoomiProcessRunner.isAliveCompat(mEngineProcess);
             String status = alive ? (checkHealth(mEnginePort) ? "running" : "starting") : "stopped";
             callback.accept(new CommandResult(true, status, "", 0));
         });

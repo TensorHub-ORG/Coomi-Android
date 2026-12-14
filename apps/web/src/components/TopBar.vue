@@ -1,47 +1,33 @@
 <script setup lang="ts">
 /**
- * 顶栏：汉堡 / 模型名 / 上下文用量。
- * 忙的时候底边跑一条 2px 蓝色扫光，让「正在干活」这件事在最顶层也能看见。
+ * 顶栏：左侧圆形抽屉按钮 / 居中模型切换胶囊 / 右侧分段用量圆环与扇形快捷工具带。
+ * 参考 CoomiPlus 视觉：去掉生硬底线，改半透明毛玻璃 + 柔滑底缘渐变融合消息流；
+ * 忙的时候底边跑一条 2px 蓝色扫光，让「正在干活」在最顶层清晰可见。
  */
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
-import { useConfigStore } from '@/stores/config'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useConfigStore, displayModelName } from '@/stores/config'
 import { useSessionStore } from '@/stores/session'
 import { useConnectionStore } from '@/stores/connection'
 import { apiGet } from '@/bridge/http'
 import { registerOverlay, unregisterOverlay } from '@/bridge/overlayStack'
+import { pickDirectory } from '@/utils/folderPicker'
 import CoomiIcon from './CoomiIcon.vue'
 import ContextTools from './ContextTools.vue'
 import UsageDetails from './UsageDetails.vue'
-import { displayModelName } from '@/stores/config'
 
-defineEmits<{ menu: [] }>()
+const emit = defineEmits<{ menu: []; search: [] }>()
 const props = defineProps<{ floating?: boolean }>()
 
 const config = useConfigStore()
 const session = useSessionStore()
 const connection = useConnectionStore()
-const router = useRouter()
 const modelOpen = ref(false)
-const pathPickerOpen = ref(false)
+
 watch(modelOpen, open => {
   if (open) registerOverlay('model-picker', () => { modelOpen.value = false })
   else unregisterOverlay('model-picker')
 })
-watch(pathPickerOpen, open => {
-  if (open) registerOverlay('session-path', () => { pathPickerOpen.value = false })
-  else unregisterOverlay('session-path')
-})
-onBeforeUnmount(() => {
-  unregisterOverlay('model-picker')
-  unregisterOverlay('session-path')
-})
-const pathInput = ref('')
-const pathNotice = ref('')
 
-const pathQuickOptions = computed(() => session.cwd ? [session.cwd] : [])
-// 先按供应商分组，供应商内再按三类能力（文本/图像理解/图像生成）分区；
-// DeepSeek 账号模型归入文本模型。
 interface PickerItem { providerId: string; provider: string; model: string }
 const providerGroups = computed(() => {
   const list: Array<{ providerId: string; provider: string; caps: { text: PickerItem[]; vision: PickerItem[]; image: PickerItem[] } }> = []
@@ -68,12 +54,13 @@ const CAP_SECTIONS: Array<{ key: 'text' | 'vision' | 'image'; label: string }> =
 const activeProviderId = ref('')
 const activeProvider = computed(() => providerGroups.value.find(group => group.providerId === activeProviderId.value) ?? providerGroups.value[0])
 const usagePercent = computed(() => Math.min(100, Math.max(0, Math.round((session.usage?.contextRatio ?? 0) * 100))))
+
 function choose(providerId: string, model: string) {
   session.selectModel(providerId, model)
   modelOpen.value = false
 }
 
-// ── 运行环境（上下文环卡片底部徽标，来自 /api/runtime/doctor 真检测）──
+// ── 运行环境（来自 /api/runtime/doctor 真检测）──
 interface RuntimeDoctor {
   runtime: { backend?: string; status?: string; active_version?: string | null; error?: string | null }
   facts?: {
@@ -111,13 +98,12 @@ const envDetail = computed(() => {
   if (facts.workspace !== false) parts.push('/workspace ✓')
   return parts.join(' · ')
 })
-onMounted(async () => {
-  try {
-    runtimeInfo.value = await apiGet<RuntimeDoctor>('/api/runtime/doctor')
-  } catch {
-    runtimeInfo.value = null
+
+function onDrawerState(event: Event) {
+  if ((event as CustomEvent<{ open?: boolean }>).detail?.open) {
+    modelOpen.value = false
   }
-})
+}
 
 function toggleModel() {
   modelOpen.value = !modelOpen.value
@@ -127,35 +113,33 @@ function toggleModel() {
   }
 }
 
-// ── 会话标记路径（第三批 5：绑定为会话执行目录）──
-function openPathPicker() {
-  pathInput.value = session.cwd || ''
-  pathNotice.value = ''
-  pathPickerOpen.value = true
+async function openPathPicker() {
+  const picked = await pickDirectory(session.cwd || '')
+  if (!picked) return
+  await session.setSessionCwd(picked)
 }
 
-function pickPath(path: string) {
-  pathInput.value = path
-}
+onMounted(async () => {
+  window.addEventListener('coomi:drawer-state', onDrawerState)
+  window.addEventListener('coomi:open-model-picker', toggleModel)
+  try {
+    runtimeInfo.value = await apiGet<RuntimeDoctor>('/api/runtime/doctor')
+  } catch {
+    runtimeInfo.value = null
+  }
+})
 
-async function savePath() {
-  const path = pathInput.value.trim()
-  if (!path) return
-  const ok = await session.setSessionCwd(path)
-  pathNotice.value = ok ? '已设置，后续对话将在此目录执行' : '设置失败：路径不存在或引擎不可用'
-  if (ok) setTimeout(() => { pathPickerOpen.value = false }, 900)
-}
-
-function browseInFileManager() {
-  pathPickerOpen.value = false
-  router.push('/files')
-}
+onBeforeUnmount(() => {
+  window.removeEventListener('coomi:drawer-state', onDrawerState)
+  window.removeEventListener('coomi:open-model-picker', toggleModel)
+  unregisterOverlay('model-picker')
+})
 </script>
 
 <template>
   <header class="topbar">
     <button class="icon-btn" aria-label="会话历史" @click="$emit('menu')">
-      <CoomiIcon name="menu" />
+      <CoomiIcon name="menu" :size="19" />
     </button>
 
     <button class="center" :aria-expanded="modelOpen" @click="toggleModel">
@@ -166,59 +150,64 @@ function browseInFileManager() {
     </button>
 
     <Teleport to="body">
-    <button v-if="modelOpen" class="model-scrim" aria-label="关闭模型选择" @click="modelOpen = false" />
-    <div v-if="modelOpen" class="model-menu">
-      <div v-if="providerGroups.length" class="model-tabs" role="tablist" aria-label="按供应商分类">
-        <button
-          v-for="group in providerGroups"
-          :key="group.providerId"
-          role="tab"
-          :aria-selected="activeProvider?.providerId === group.providerId"
-          :class="{ active: activeProvider?.providerId === group.providerId }"
-          @click="activeProviderId = group.providerId"
-        >{{ group.provider }}</button>
-      </div>
-      <section class="model-list" role="tabpanel">
-        <template v-if="activeProvider">
-          <template v-for="cap in CAP_SECTIONS" :key="cap.key">
-            <template v-if="activeProvider.caps[cap.key].length">
-              <p class="cap-label">{{ cap.label }}</p>
-              <button
-                v-for="item in activeProvider.caps[cap.key]" :key="item.providerId + ':' + item.model" class="model-row"
-                :class="{ selected: item.providerId === config.currentProviderId && item.model === config.currentModel }"
-                @click="choose(item.providerId, item.model)"
-              >
-                <span><b>{{ displayModelName(item.model) }}</b></span>
-                <CoomiIcon v-if="item.providerId === config.currentProviderId && item.model === config.currentModel" name="check" :size="15" />
-              </button>
+      <Transition name="model-scrim">
+        <button v-if="modelOpen" class="model-scrim" aria-label="关闭模型选择" @click="modelOpen = false" />
+      </Transition>
+      <Transition name="model-menu">
+        <div v-if="modelOpen" class="model-menu">
+          <div v-if="providerGroups.length" class="model-tabs" role="tablist" aria-label="按供应商分类">
+            <button
+              v-for="group in providerGroups"
+              :key="group.providerId"
+              role="tab"
+              :aria-selected="activeProvider?.providerId === group.providerId"
+              :class="{ active: activeProvider?.providerId === group.providerId }"
+              @click="activeProviderId = group.providerId"
+            >{{ group.provider }}</button>
+          </div>
+          <section class="model-list" role="tabpanel">
+            <template v-if="activeProvider">
+              <template v-for="cap in CAP_SECTIONS" :key="cap.key">
+                <template v-if="activeProvider.caps[cap.key].length">
+                  <p class="cap-label">{{ cap.label }}</p>
+                  <button
+                    v-for="item in activeProvider.caps[cap.key]"
+                    :key="item.providerId + ':' + item.model"
+                    class="model-row"
+                    :class="{ selected: item.providerId === config.currentProviderId && item.model === config.currentModel }"
+                    @click="choose(item.providerId, item.model)"
+                  >
+                    <span><b>{{ displayModelName(item.model) }}</b></span>
+                    <CoomiIcon v-if="item.providerId === config.currentProviderId && item.model === config.currentModel" name="check" :size="15" />
+                  </button>
+                </template>
+              </template>
             </template>
-          </template>
-        </template>
-        <p v-if="!activeProvider || (activeProvider.caps.text.length + activeProvider.caps.vision.length + activeProvider.caps.image.length === 0)" class="model-empty">{{ providerGroups.length ? '该供应商暂无可用模型' : '暂无已配置供应商' }}</p>
-      </section>
-    </div>
+            <p v-if="!activeProvider || (activeProvider.caps.text.length + activeProvider.caps.vision.length + activeProvider.caps.image.length === 0)" class="model-empty">
+              {{ providerGroups.length ? '该供应商暂无可用模型' : '暂无已配置供应商' }}
+            </p>
+          </section>
+        </div>
+      </Transition>
     </Teleport>
 
-    <ContextTools :floating="props.floating" :usage-percent="usagePercent" @open="modelOpen = false">
-      <template #usage><UsageDetails :runtime-info="runtimeInfo" :env-badge-class="envBadgeClass" :env-badge-label="envBadgeLabel" :env-detail="envDetail" @path="openPathPicker" /></template>
+    <ContextTools
+      :floating="props.floating"
+      :usage-percent="usagePercent"
+      @open="modelOpen = false"
+      @search="emit('search')"
+    >
+      <template #usage="{ onSearch }">
+        <UsageDetails
+          :runtime-info="runtimeInfo"
+          :env-badge-class="envBadgeClass"
+          :env-badge-label="envBadgeLabel"
+          :env-detail="envDetail"
+          @path="openPathPicker"
+          @search="onSearch"
+        />
+      </template>
     </ContextTools>
-
-    <div v-if="pathPickerOpen" class="path-mask" @click="pathPickerOpen = false">
-      <div class="path-sheet" @click.stop>
-        <p class="path-title">会话标记路径</p>
-        <p class="path-desc">绑定为当前会话的执行目录，coomi 将在此目录下工作。</p>
-        <input v-model="pathInput" class="path-input" placeholder="输入运行时路径" spellcheck="false" @keyup.enter="savePath" />
-        <div class="path-quick">
-          <button v-for="p in pathQuickOptions" :key="p" class="chip" @click="pickPath(p)">当前工作目录</button>
-          <button class="chip" @click="browseInFileManager">在文件管理器中浏览…</button>
-        </div>
-        <p v-if="pathNotice" class="path-notice">{{ pathNotice }}</p>
-        <div class="path-actions">
-          <button class="btn ghost" @click="pathPickerOpen = false">取消</button>
-          <button class="btn primary" @click="savePath">设置</button>
-        </div>
-      </div>
-    </div>
 
     <div v-if="session.isBusy" class="sweep"><i /></div>
   </header>
@@ -227,125 +216,206 @@ function browseInFileManager() {
 <style scoped>
 .topbar {
   position: relative;
-  display: flex; align-items: center; justify-content: space-between; gap: 4px; flex-shrink: 0;
-  min-height: 52px; padding: calc(var(--safe-top) + 6px) 8px 6px;
-  background: var(--bg);
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+  z-index: 15;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+  min-height: 54px;
+  padding: calc(var(--safe-top) + 6px) 12px 6px;
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
 }
-.model-scrim { position: fixed; inset: 0; z-index: 19; border: 0; background: rgba(0,0,0,0.3); }
+/* 底部柔和融合渐隐（参考 CoomiPlus），消解硬分割线 */
+.topbar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -18px;
+  height: 18px;
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg) 80%, transparent),
+    transparent
+  );
+  pointer-events: none;
+}
+
+.model-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  border: 0;
+  background: rgba(15, 23, 42, .26);
+}
 .model-menu {
-  position: fixed; z-index: 20; top: calc(var(--safe-top) + 49px); left: 50%;
-  width: min(78vw, 300px); max-height: min(70vh, 420px); overflow-y: auto;
-  transform: translateX(-50%); padding: 6px; border: 1px solid var(--border);
-  border-radius: var(--r-card); background: var(--bg); box-shadow: var(--shadow-2);
-  animation: menu-pop .2s cubic-bezier(.2, .9, .3, 1.2) both;
+  position: fixed;
+  z-index: 50;
+  top: calc(var(--safe-top) + 54px);
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  width: min(82vw, 316px);
+  max-height: min(68vh, 430px);
+  overflow: hidden;
+  transform: translateX(-50%);
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--bg);
+  box-shadow: var(--shadow-2);
 }
-@keyframes menu-pop {
-  from { opacity: 0; transform: translateX(-50%) translateY(-6px) scale(.97); }
-  to { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+.model-menu-enter-active, .model-menu-leave-active {
+  transition: opacity .18s ease, transform .2s cubic-bezier(.22, 1, .36, 1);
 }
+.model-menu-enter-from, .model-menu-leave-to {
+  opacity: 0;
+  transform: translateX(-50%) translateY(-6px) scale(.97);
+}
+.model-scrim-enter-active, .model-scrim-leave-active { transition: opacity .18s ease; }
+.model-scrim-enter-from, .model-scrim-leave-to { opacity: 0; }
+
 .model-tabs {
-  display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none;
-  max-width: 100%; min-height: 42px; border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+  min-height: 40px;
+  border-bottom: 1px solid var(--border);
 }
 .model-tabs::-webkit-scrollbar { display: none; }
 .model-tabs button {
-  position: relative; flex: 1 0 auto; min-width: 0; padding: 0 10px;
-  color: var(--text-3); font-size: 11.5px; font-weight: 600;
-  white-space: nowrap; text-align: center;
+  position: relative;
+  flex: 1 0 auto;
+  min-width: 0;
+  padding: 0 10px;
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  text-align: center;
 }
 .model-tabs button.active { color: var(--blue); }
 .model-tabs button.active::after {
-  content: ''; position: absolute; right: 18%; bottom: -1px; left: 18%;
-  height: 2px; border-radius: 2px; background: var(--blue);
+  content: '';
+  position: absolute;
+  right: 18%;
+  bottom: -1px;
+  left: 18%;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--blue);
 }
-.model-list { max-height: min(43vh, 322px); overflow-y: auto; padding-top: 5px; scrollbar-width: none; }
-.model-list::-webkit-scrollbar { display: none; }
-.path-mask { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.4); display: flex; align-items: flex-end; }
-.path-sheet {
-  max-height: 100%; overflow-y: auto;
-  width: 100%;
-  background: var(--bg-card);
-  border-radius: 18px 18px 0 0;
-  padding: 18px 16px calc(16px + var(--safe-bottom));
+.model-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(44vh, 330px);
+  overflow-y: auto;
+  padding-top: 5px;
 }
-.path-title { margin: 0; font-size: 16px; font-weight: 650; }
-.path-desc { margin: 4px 0 12px; font-size: 12.5px; color: var(--text-3); }
-.path-input {
+.model-list::-webkit-scrollbar-track { margin: 6px 0 12px; }
+.model-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   width: 100%;
-  min-height: 44px;
-  padding: 0 12px;
-  border: 1px solid var(--border-strong);
+  min-height: 38px;
+  padding: 7px 9px;
+  border: 0;
   border-radius: var(--r-sm);
-  background: var(--bg-input);
+  background: none;
   color: var(--text);
-  font-family: var(--font-mono);
-  font-size: 12.5px;
+  text-align: left;
 }
-.path-quick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-.chip {
-  padding: 6px 12px;
-  border-radius: var(--r-pill);
-  background: var(--fill-strong);
-  color: var(--text-2);
-  font-size: 12px;
-}
-.path-notice { margin: 10px 0 0; font-size: 12.5px; color: var(--ok); }
-.path-actions { display: flex; gap: 10px; margin-top: 16px; }
-.path-actions .btn { flex: 1; }
-.btn.primary { background: var(--blue); color: #fff; }
-.btn.ghost { background: var(--fill-strong); color: var(--text); }
-.model-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 38px; padding: 7px 9px; border: 0; border-radius: var(--r-sm); background: none; color: var(--text); text-align: left; }
 .model-row span { display: flex; flex: 1; min-width: 0; flex-direction: column; overflow: hidden; }
 .model-row b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 12.5px; font-weight: 500; }
-.model-row small { overflow: hidden; color: var(--text-3); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 .model-row.selected { background: var(--blue-soft); color: var(--blue); }
 .model-row:active { background: var(--fill-press); }
 .model-empty { padding: 16px 10px; text-align: center; font-size: 12.5px; color: var(--text-3); }
-.cap-label { margin: 10px 0 2px; font-size: 11px; font-weight: 700; color: var(--text-3); }
+.cap-label { margin: 10px 0 2px 4px; font-size: 11px; font-weight: 700; color: var(--text-3); }
 .cap-label:first-child { margin-top: 2px; }
+
+/* 左侧圆形抽屉按钮：与右侧 40px 用量圆环按钮形成对称锚点 */
 .icon-btn {
-  display: grid; place-items: center; flex-shrink: 0;
-  width: 40px; height: 40px;
-  border: 0; border-radius: 50%; background: none; color: var(--text-2);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--fill);
+  color: var(--text-2);
+  transition: background .15s ease, color .15s ease, transform .12s ease;
 }
-.icon-btn:active { background: var(--fill); }
-.floating-button:focus-visible { box-shadow: inset 0 0 0 2px var(--blue); }
-/* 顶栏流内子元素是 菜单/小窗/用量 三个：space-between 会把小窗按钮挤到正中间，
-   被绝对定位的模型名盖住。margin-left:auto 让它靠右与用量按钮成组。 */
-.floating-button { margin-left: auto; margin-right: 2px; }
+.icon-btn:active {
+  background: var(--fill-press);
+  color: var(--blue);
+  transform: scale(.94);
+}
+
 .center {
-  position: relative; flex: 1; min-width: 0;
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  height: 36px; padding: 0 6px;
-  border: 0; border-radius: var(--r-pill); background: none; color: var(--text);
-  transition: background .15s;
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 38px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: none;
+  color: var(--text);
+  transition: background .15s ease;
 }
 .center:active { background: var(--fill-strong); }
 .model {
-  font-size: 15.5px; font-weight: 650; letter-spacing: -.1px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -.1px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .plan {
-  flex-shrink: 0; padding: 2px 7px; border-radius: var(--r-pill);
-  background: var(--blue-soft); color: var(--blue);
-  font-size: 11px; font-weight: 600;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: var(--blue-soft);
+  color: var(--blue);
+  font-size: 11px;
+  font-weight: 600;
 }
-/* 演示标记用点缀橙，和蓝色的功能性标记（计划）区分开。 */
 .demo {
-  flex-shrink: 0; padding: 2px 7px; border-radius: var(--r-pill);
-  background: var(--orange-soft); color: var(--orange);
-  font-size: 11px; font-weight: 600;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: var(--r-pill);
+  background: var(--orange-soft);
+  color: var(--orange);
+  font-size: 11px;
+  font-weight: 600;
 }
-.caret { color: var(--text-3); }
+.caret { flex-shrink: 0; color: var(--text-3); }
 
-/* 底边扫光：不表示进度，只表示「还在动」。 */
+/* 底边扫光：运行态轻提示 */
 .sweep {
-  position: absolute; left: 0; right: 0; bottom: 0;
-  height: 2px; overflow: hidden;
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
 }
 .sweep i {
-  display: block; width: 100%; height: 100%;
+  display: block;
+  width: 100%;
+  height: 100%;
   background: linear-gradient(90deg, transparent, var(--blue), transparent);
   animation: coomi-sweep 1.25s ease-in-out infinite;
 }

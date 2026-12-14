@@ -10,14 +10,16 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import type { AssistantMessage, UserMessage } from '@/stores/viewModel'
 import { useSessionStore } from '@/stores/session'
+import { useConfigStore } from '@/stores/config'
 import { renderMarkdown } from '@/utils/markdown'
 import CoomiIcon from './CoomiIcon.vue'
 import FileInline from './FileInline.vue'
 import AttachmentStrip from './AttachmentStrip.vue'
 import { attachmentFromPath } from '@/utils/attachments'
 
-const props = defineProps<{ msg: AssistantMessage | UserMessage }>()
+const props = defineProps<{ msg: (AssistantMessage | UserMessage) & { turnId?: string }; inProcess?: boolean }>()
 const session = useSessionStore()
+const config = useConfigStore()
 
 const RATE = 60
 const blocks = ref<string[]>([])
@@ -36,6 +38,26 @@ const isLastUser = computed(() => isUser.value && session.lastUserMessage === pr
 const isLastAssistant = computed(() => isAssistant.value && session.lastAssistantMessage === props.msg)
 const streaming = computed(() => props.msg.kind === 'assistant' && props.msg.streaming)
 const src = computed(() => props.msg.content)
+const showCardFrame = computed(() => config.waterfallCardFrame)
+const hasAssistantContent = computed(() =>
+  isAssistant.value && (blocks.value.length > 0 || filePaths.value.length > 0 || src.value.trim().length > 0)
+)
+/** 正在执行中的当前轮次（或过程块内部）的助手消息不显示「复制 / 回撤」，仅最终回复底部展示。 */
+const isExecutingTurn = computed(() => {
+  if (!isAssistant.value || !session.isBusy) return false
+  const activeTurnId = [...session.timeline].reverse().find(item => item.turnId)?.turnId
+  if (activeTurnId && props.msg.turnId) return props.msg.turnId === activeTurnId
+  const lastUserIdx = session.timeline.map(item => item.kind).lastIndexOf('user')
+  const myIdx = session.timeline.indexOf(props.msg)
+  return myIdx > lastUserIdx
+})
+const showAssistantActions = computed(() =>
+  isAssistant.value
+  && !props.inProcess
+  && !streaming.value
+  && !isExecutingTurn.value
+  && (blocks.value.length > 0 || filePaths.value.length > 0),
+)
 
 /** 编辑：把该消息文本回填到输入框，发送时覆盖该轮重新执行。 */
 function editUserMessage() {
@@ -156,13 +178,13 @@ async function copyAll() {
     </div>
   </div>
 
-  <div v-else class="assistant response-card" :class="{ life: isLife, streaming }">
-    <svg v-if="streaming" class="card-border-tracer" aria-hidden="true"><rect x="1" y="1" pathLength="100" /></svg>
+  <div v-else-if="hasAssistantContent" class="assistant" :class="{ 'response-card': showCardFrame, 'response-flat': !showCardFrame, life: isLife, streaming }">
+    <svg v-if="streaming && showCardFrame" class="card-border-tracer" aria-hidden="true"><rect x="1" y="1" pathLength="100" /></svg>
     <div v-if="isLife" class="life-tag"><CoomiIcon name="lifeRings" :size="12" /><span>生命体</span></div>
     <div v-for="(h, i) in blocks" :key="i" class="md blk cascade" v-html="h" />
     <FileInline v-if="filePaths.length" :paths="filePaths" />
     <span v-if="streaming" class="stream-caret" />
-    <div v-if="!streaming" class="acts">
+    <div v-if="showAssistantActions" class="acts">
       <button class="act" @click="copyAll">
         <CoomiIcon :name="copied ? 'check' : 'copy'" :size="15" />
         <span>{{ copied ? '已复制' : '复制' }}</span>
@@ -206,6 +228,11 @@ async function copyAll() {
   font-size: 15.5px; line-height: 1.55; word-break: break-word;
   white-space: pre-wrap; text-align: left;
 }
+.bubble::selection,
+.bubble *::selection {
+  background: var(--user-selection-bg);
+  color: var(--user-selection-text);
+}
 @media (prefers-reduced-motion: reduce) {
   .row.user.morph-arrived .bubble, .row.user.morph-arrived .acts .act { animation: none; }
   .row.user.morph-arrived .bubble::after { display: none; }
@@ -214,6 +241,7 @@ async function copyAll() {
 .assistant { max-width: 100%; color: var(--text); }
 .response-card { position:relative;overflow:hidden;min-width:0;padding:12px 13px;border:1px solid var(--border);border-radius:var(--r-card);background:var(--bg);box-shadow:var(--shadow-1); }
 .response-card.streaming { border-color:color-mix(in srgb,var(--blue) 32%,var(--border)); }
+.response-flat { position:relative;min-width:0;padding:2px 2px;border:0;border-radius:0;background:transparent;box-shadow:none; }
 .output-glow { position:absolute;top:0;left:0;right:0;height:2px;overflow:hidden; }
 .output-glow i { display:block;width:45%;height:100%;background:linear-gradient(90deg,transparent,var(--blue),transparent);animation:output-travel 1.25s ease-in-out infinite; }
 @keyframes output-travel { from{transform:translateX(-110%)} to{transform:translateX(330%)} }

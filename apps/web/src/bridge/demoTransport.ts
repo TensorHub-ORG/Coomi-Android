@@ -25,7 +25,41 @@ export class DemoTransport implements Transport {
 
   connect(): void {
     this.emitState('connecting')
-    this.after(240, () => this.emitState('open'))
+    this.after(240, () => {
+      this.emitState('open')
+      this.emitEvent({
+        event_type: 'session_loaded',
+        session_id: 'demo',
+        cwd: '/workspace/coomi-android',
+        usage: { input_tokens: 18400, output_tokens: 3200, total_tokens: 21600 },
+      })
+      this.emitEvent({
+        event_type: 'usage_update',
+        usage: {
+          input_tokens: 18400,
+          output_tokens: 3200,
+          total_tokens: 21600,
+          context_ratio: 0.34,
+          context_used_tokens: 43520,
+          context_window_tokens: 128000,
+          cache_hit_rate: 0.64,
+          cache_data_available: true,
+          turn_cache_hit_rate: 0.72,
+          turn_cache_data_available: true,
+          turn_rate_tps: 46.8,
+          turn_elapsed_ms: 4200,
+          turn_output_tokens: 1180,
+        },
+        context_categories: {
+          messages: 19600,
+          system_tools: 11200,
+          skills: 5400,
+          mcp_tools: 3800,
+          system_prompt: 2420,
+          other: 1100,
+        },
+      })
+    })
   }
 
   close(): void {

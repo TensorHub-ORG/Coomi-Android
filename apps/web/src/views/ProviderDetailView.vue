@@ -29,6 +29,7 @@ interface ProviderDraft {
   protocol: ProviderProtocol
   contextWindow: number
   supportsWebSearch: boolean
+  supportsVision: boolean
   modelDescriptions: Record<string, string>
   modelParameters: Record<string, ModelParameters>
   capabilityOverrides: Record<string, CapabilityOverride>
@@ -127,8 +128,16 @@ function emptyDraft(id = '', name = ''): ProviderDraft {
     protocol: preset?.protocol || 'openai_compatible',
     contextWindow: 256000,
     supportsWebSearch: false,
+    supportsVision: false,
     modelDescriptions: {}, modelParameters: {}, capabilityOverrides: {},
   }
+}
+
+function isMeaningfulOverride(entry: CapabilityOverride): boolean {
+  if (entry.text === false) return true
+  if (entry.vision === true) return true
+  if (entry.image_generation === true) return true
+  return false
 }
 
 function draftFromProvider(value: ProviderConfig | null): ProviderDraft {
@@ -144,8 +153,12 @@ function draftFromProvider(value: ProviderConfig | null): ProviderDraft {
     protocol: normalizeProtocol(value.toolProtocol || value.type),
     contextWindow: value.contextWindow || 256000,
     supportsWebSearch: !!value.supportsWebSearch,
+    supportsVision: !!value.supportsVision,
     modelDescriptions: { ...(value.modelDescriptions ?? {}) }, modelParameters: { ...(value.modelParameters ?? {}) },
-    capabilityOverrides: { ...(value.capabilityOverrides ?? {}) },
+    capabilityOverrides: Object.fromEntries(
+      Object.entries(value.capabilityOverrides ?? {})
+        .filter(([, entry]) => isMeaningfulOverride(entry)),
+    ),
   }
 }
 
@@ -172,10 +185,28 @@ function modelContextSelection(model: string): string {
   return CONTEXT_WINDOW_PRESETS.includes(value) ? String(value) : 'custom'
 }
 
+const VISION_NAME_HINTS = [
+  'vision', '-vl', 'vl-', '/vl', 'vlm',
+  'gpt-4o', 'gpt-4.1', 'gpt-5', 'gpt-6', 'o3', 'o4-mini',
+  'claude', 'gemini',
+  'glm-4v', 'glm-5v', 'glm-4.5v',
+  'pixtral', 'internvl', 'minicpm-v', 'llava',
+  'qwen2-vl', 'qwen2.5-vl', 'qwen3-vl',
+  'step-1v', 'step-2v', 'doubao-vision',
+  'multimodal', 'omni',
+]
+
+function looksLikeVisionModel(model: string): boolean {
+  const name = model.toLowerCase()
+  return VISION_NAME_HINTS.some(hint => name.includes(hint))
+}
+
 function capabilityEnabled(model: string, key: 'text' | 'vision' | 'image_generation'): boolean {
   const override = draft.value?.capabilityOverrides[model]?.[key]
   if (override !== undefined) return override
-  return key === 'text'
+  if (key === 'text') return true
+  if (key === 'vision') return Boolean(draft.value?.supportsVision) || looksLikeVisionModel(model)
+  return false
 }
 const visibleModels = computed(() => {
   if (!draft.value) return []
@@ -373,14 +404,21 @@ watch([pendingBack, pendingClear, pendingDelete], values => {
 onBeforeUnmount(() => unregisterOverlay('provider-confirm'))
 
 function providerInput(value: ProviderDraft): ProviderInput {
-  const capabilityOverrides = { ...value.capabilityOverrides }
+  // 仅保存用户真正修改过的模型能力覆盖，不再给未动过的模型强写 vision: false，
+  // 留给引擎按显式覆盖 -> 顶层 supportsVision -> 模型名启发式三层判定。
+  const capabilityOverrides: Record<string, CapabilityOverride> = {}
   for (const model of value.models) {
-    capabilityOverrides[model] = {
-      text: capabilityOverrides[model]?.text ?? true,
-      vision: capabilityOverrides[model]?.vision ?? false,
-      image_generation: capabilityOverrides[model]?.image_generation ?? false,
+    const existing = value.capabilityOverrides[model]
+    if (!existing) continue
+    const entry: CapabilityOverride = {
+      text: existing.text ?? true,
+      vision: existing.vision ?? false,
+      image_generation: existing.image_generation ?? false,
     }
+    if (entry.text && !entry.vision && !entry.image_generation) continue
+    capabilityOverrides[model] = entry
   }
+  const anyVision = value.models.some(model => capabilityOverrides[model]?.vision === true)
   return {
     id: value.id.trim(),
     name: value.name.trim(),
@@ -395,6 +433,7 @@ function providerInput(value: ProviderDraft): ProviderInput {
       ? Math.max(32, Math.min(1048, Math.round(customContextWindow.value || 64))) * 1000
       : value.contextWindow,
     supportsWebSearch: value.supportsWebSearch,
+    supportsVision: anyVision || value.supportsVision,
     modelDescriptions: { ...value.modelDescriptions }, modelParameters: { ...value.modelParameters }, capabilityOverrides,
     activate: false,
   }
@@ -508,7 +547,6 @@ function addManualModel() {
   const value = manualModel.value.trim()
   if (!value || draft.value.models.includes(value)) return
   draft.value.models.push(value)
-  draft.value.capabilityOverrides[value] = { text: true, vision: false, image_generation: false }
   manualModel.value = ''
 }
 

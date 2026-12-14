@@ -51,6 +51,9 @@ public final class UpdateChecker {
     private static final String KEY_TEST_UPDATE_DOT = "test_update_dot_enabled";
     private static final String KEY_UPDATE_REMINDERS = "update_reminders_enabled";
     private static final String TAG = "UpdateChecker";
+    private static final Object DOWNLOAD_LOCK = new Object();
+    private static long sActiveDownloadId = -1L;
+    private static String sActiveDownloadUrl = null;
 
     public interface Callback {
         void onResult(boolean hasUpdate, String version, String notes, String error);
@@ -100,7 +103,7 @@ public final class UpdateChecker {
                 java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
                 byte[] chunk = new byte[8192];
                 int n;
-                while ((n = in.read(chunk)) >= 0) buffer.write(chunk, 0, n);
+                while ((n = in.read(chunk)) > 0) buffer.write(chunk, 0, n);
                 return new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
             }
         } catch (Exception e) {
@@ -188,9 +191,47 @@ public final class UpdateChecker {
         }).start();
     }
 
+    private static boolean isDownloadActive(DownloadManager dm, long downloadId) {
+        if (dm == null || downloadId <= 0L) return false;
+        Cursor cursor = null;
+        try {
+            cursor = dm.query(new DownloadManager.Query().setFilterById(downloadId));
+            if (cursor != null && cursor.moveToFirst()) {
+                int col = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
+                if (col >= 0) {
+                    int status = cursor.getInt(col);
+                    return status == DownloadManager.STATUS_PENDING
+                        || status == DownloadManager.STATUS_RUNNING
+                        || status == DownloadManager.STATUS_PAUSED;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) cursor.close();
+        }
+        return false;
+    }
+
     public static void downloadAndInstall(Context context, String apkUrl, String version) {
+        final Context appContext = context.getApplicationContext();
+        final DownloadManager dm = (DownloadManager) appContext.getSystemService(Context.DOWNLOAD_SERVICE);
+        if (dm == null) {
+            new Handler(Looper.getMainLooper()).post(() ->
+                Toast.makeText(appContext, "系统下载服务不可用", Toast.LENGTH_LONG).show());
+            return;
+        }
+        synchronized (DOWNLOAD_LOCK) {
+            if (sActiveDownloadId > 0L && isDownloadActive(dm, sActiveDownloadId)) {
+                new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(appContext, "更新包正在下载中，请在通知栏查看进度", Toast.LENGTH_SHORT).show());
+                return;
+            }
+            sActiveDownloadId = -1L;
+            sActiveDownloadUrl = null;
+        }
+
         // 远端 version 拼入文件名前做净化，防路径穿越。
-        String safeVersion = version.replaceAll("[^A-Za-z0-9._-]", "_");
+        String safeVersion = (version == null ? "latest" : version).replaceAll("[^A-Za-z0-9._-]", "_");
         String fileName = "coomi-update-" + safeVersion + ".apk";
 
         DownloadManager.Request request = new DownloadManager.Request(Uri.parse(apkUrl));
@@ -202,68 +243,89 @@ public final class UpdateChecker {
         // App 私有目录（files/downloads）会被它以 "Unsupported path" 拒绝（Android 10+）。
         // 用 App 专属外部目录 Android/data/<pkg>/files/Download/。
         File target;
-        File externalDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        File externalDir = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         if (externalDir != null) {
-            request.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName);
+            request.setDestinationInExternalFilesDir(appContext, Environment.DIRECTORY_DOWNLOADS, fileName);
             target = new File(externalDir, fileName);
         } else {
-            File dir = new File(context.getFilesDir(), "downloads");
+            File dir = new File(appContext.getFilesDir(), "downloads");
             if (!dir.isDirectory()) dir.mkdirs();
             request.setDestinationUri(Uri.fromFile(new File(dir, fileName)));
             target = new File(dir, fileName);
         }
         if (target.isFile()) target.delete();
 
-        DownloadManager dm = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
         final long downloadId;
-        try {
-            downloadId = dm.enqueue(request);
-        } catch (Exception e) {
-            Toast.makeText(context, "发起更新下载失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
-            return;
+        synchronized (DOWNLOAD_LOCK) {
+            if (sActiveDownloadId > 0L && isDownloadActive(dm, sActiveDownloadId)) {
+                new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(appContext, "更新包正在下载中，请在通知栏查看进度", Toast.LENGTH_SHORT).show());
+                return;
+            }
+            try {
+                downloadId = dm.enqueue(request);
+                sActiveDownloadId = downloadId;
+                sActiveDownloadUrl = apkUrl;
+            } catch (Exception e) {
+                new Handler(Looper.getMainLooper()).post(() ->
+                    Toast.makeText(appContext, "发起更新下载失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+                return;
+            }
         }
+        new Handler(Looper.getMainLooper()).post(() ->
+            Toast.makeText(appContext, "已开始后台下载更新包，请在通知栏查看进度", Toast.LENGTH_SHORT).show());
 
         // 下载完成后触发安装
-        DownloadManager manager = dm;
+        final DownloadManager manager = dm;
         BroadcastReceiver receiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context ctx, Intent intent) {
                 long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1);
                 if (id != downloadId) return;
-                ctx.unregisterReceiver(this);
-                File downloaded = new File(target.getAbsolutePath());
+                synchronized (DOWNLOAD_LOCK) {
+                    if (sActiveDownloadId == downloadId) {
+                        sActiveDownloadId = -1L;
+                        sActiveDownloadUrl = null;
+                    }
+                }
                 try {
-                    Cursor cursor = manager.query(new DownloadManager.Query().setFilterById(id));
+                    appContext.unregisterReceiver(this);
+                } catch (IllegalArgumentException ignored) { }
+                File downloaded = new File(target.getAbsolutePath());
+                Cursor cursor = null;
+                try {
+                    cursor = manager.query(new DownloadManager.Query().setFilterById(id));
                     int status = -1;
                     if (cursor != null && cursor.moveToFirst()) {
                         int col = cursor.getColumnIndex(DownloadManager.COLUMN_STATUS);
                         if (col >= 0) status = cursor.getInt(col);
-                        cursor.close();
                     }
                     if (status != DownloadManager.STATUS_SUCCESSFUL || !downloaded.isFile()) {
-                        Toast.makeText(ctx, "更新包下载失败", Toast.LENGTH_LONG).show();
+                        Toast.makeText(appContext, "更新包下载失败", Toast.LENGTH_LONG).show();
                         return;
                     }
                     // 安装前校验签名与当前安装一致，防止更新源被篡改。
-                    if (!signatureMatches(ctx, downloaded)) {
-                        Toast.makeText(ctx, "更新包签名校验失败，已取消安装", Toast.LENGTH_LONG).show();
+                    if (!signatureMatches(appContext, downloaded)) {
+                        Toast.makeText(appContext, "更新包签名校验失败，已取消安装", Toast.LENGTH_LONG).show();
                         return;
                     }
-                    Uri uri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", downloaded);
+                    Uri uri = FileProvider.getUriForFile(appContext, appContext.getPackageName() + ".fileprovider", downloaded);
                     Intent install = new Intent(Intent.ACTION_VIEW);
                     install.setDataAndType(uri, "application/vnd.android.package-archive");
                     install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                     install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(install);
+                    appContext.startActivity(install);
                 } catch (Exception e) {
-                    Toast.makeText(ctx, "无法打开安装器：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                    Toast.makeText(appContext, "无法打开安装器：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                } finally {
+                    if (cursor != null) cursor.close();
                 }
             }
         };
-        context.registerReceiver(receiver,
+        appContext.registerReceiver(receiver,
             new android.content.IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                ? Context.RECEIVER_NOT_EXPORTED : 0);
+                ? Context.RECEIVER_EXPORTED : 0);
     }
 
     /** 校验下载的 APK 签名证书与当前安装一致（防 MITM/被篡改的更新包）。
@@ -298,11 +360,17 @@ public final class UpdateChecker {
     /** 供 Dashboard 使用：弹结果对话框。 */
     public static void checkAndPrompt(Context context, Runnable after) {
         check(context, true, (hasUpdate, version, notes, error) -> {
-            ((android.app.Activity) context).runOnUiThread(() -> {
+            if (!(context instanceof android.app.Activity)) {
+                if (after != null) after.run();
+                return;
+            }
+            android.app.Activity activity = (android.app.Activity) context;
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
                 if (error != null) {
-                    Toast.makeText(context, error, Toast.LENGTH_LONG).show();
+                    Toast.makeText(activity, error, Toast.LENGTH_LONG).show();
                 } else if (!hasUpdate) {
-                    Toast.makeText(context, "已是最新版本（" + version + "）", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity, "已是最新版本（" + version + "）", Toast.LENGTH_SHORT).show();
                 } else {
                     boolean testVersion = version != null && version.contains("测试版");
                     String message;
@@ -313,7 +381,7 @@ public final class UpdateChecker {
                             ? "正在后台下载更新包，完成后自动弹出安装。"
                             : notes + "\n\n正在后台下载更新包，完成后自动弹出安装。";
                     }
-                    new AlertDialog.Builder(context)
+                    new AlertDialog.Builder(activity)
                         .setTitle("发现新版本 " + version)
                         .setMessage(message)
                         .setPositiveButton("知道了", null)

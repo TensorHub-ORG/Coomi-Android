@@ -4,7 +4,7 @@
  * 数据来自引擎 /api/catalog；安装走 /api/catalog/{mcp,skills}/install。
  * 交互：点击「安装」→ 弹出确认（名称/描述/来源/生效方式）→ MCP 再填参数，Skill 直接安装。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import PageHead from '@/components/PageHead.vue'
 import CoomiIcon from '@/components/CoomiIcon.vue'
@@ -426,6 +426,9 @@ async function installMcp() {
 async function installSkill(item: SkillItem) {
   busy.value = item.id
   notice.value = ''
+  importBusy.value = true
+  importStage.value = scope.value === 'market' ? `正在下载「${item.name}」…` : `正在安装「${item.name}」…`
+  importPercent.value = 30
   try {
     if (scope.value === 'market') {
       // 社区市场条目：按 repository/ref/subdir 直达安装（内置目录不认的 id）。
@@ -443,6 +446,8 @@ async function installSkill(item: SkillItem) {
         }),
       })
       await parseRes(res)
+      importPercent.value = 100
+      importStage.value = '安装完成'
       notice.value = `已安装 Skill「${market.name}」，重启引擎或新开会话后生效`
       await loadMarket()
     } else {
@@ -452,22 +457,97 @@ async function installSkill(item: SkillItem) {
         body: JSON.stringify({ id: item.id }),
       })
       await parseRes(res)
+      importPercent.value = 100
+      importStage.value = '安装完成'
       notice.value = `已安装 Skill「${item.name}」，重启引擎或新开会话后生效`
       await load()
     }
   } catch (e) {
     notice.value = `安装失败：${e instanceof Error ? e.message : String(e)}`
+    importStage.value = ''
   } finally {
     busy.value = null
+    importBusy.value = false
+    setTimeout(() => { if (!importBusy.value) { importPercent.value = 0; importStage.value = '' } }, 1200)
   }
 }
 
-onMounted(() => { void load(); void loadServers() })
-// 从控制台进入：返回统一回控制台（浏览器环境回聊天主页）
+interface FilesImportedDetail { paths: string[]; requestId?: string | null }
+
 const importError = ref('')
+const importStage = ref('')
+const importPercent = ref(0)
+const importBusy = ref(false)
+let pendingSkillImport = false
 const customMcp = ref(false)
 const customMcpName = ref('')
 const customMcpConfig = ref('')
+
+async function readFileAsBase64(path: string): Promise<string | null> {
+  try {
+    const res = await authedFetch(`/api/fs/raw?path=${encodeURIComponent(path)}`)
+    if (!res.ok) return null
+    const buffer = await res.arrayBuffer()
+    const bytes = new Uint8Array(buffer)
+    let binary = ''
+    const chunk = 0x8000
+    for (let index = 0; index < bytes.length; index += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + chunk))
+    }
+    return btoa(binary)
+  } catch {
+    return null
+  }
+}
+
+async function onFilesImported(event: Event) {
+  const detail = (event as CustomEvent<FilesImportedDetail>).detail
+  if (!pendingSkillImport || !detail?.paths?.length) return
+  pendingSkillImport = false
+  const path = detail.paths.find(item => item.toLowerCase().endsWith('.zip'))
+  if (!path) {
+    importError.value = '请选择 .zip 格式的 Skill 包'
+    importStage.value = ''
+    return
+  }
+  importBusy.value = true
+  importError.value = ''
+  try {
+    importStage.value = '正在读取 Skill 压缩包…'
+    importPercent.value = 25
+    const encoded = await readFileAsBase64(path)
+    if (!encoded) throw new Error('读取文件失败')
+    importStage.value = '正在上传并解包安装…'
+    importPercent.value = 65
+    const id = path.split('/').pop()?.replace(/\.zip$/i, '') || 'imported-skill'
+    const res = await authedFetch('/api/catalog/skills/import-zip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, data: encoded }),
+    })
+    importPercent.value = 90
+    await parseRes(res)
+    importPercent.value = 100
+    importStage.value = '安装完成'
+    notice.value = `Skill「${id}」已导入并安装，新开会话后生效`
+    await Promise.all([load(), loadInstalled()])
+  } catch (e) {
+    importError.value = `导入失败：${e instanceof Error ? e.message : String(e)}`
+    importStage.value = ''
+  } finally {
+    importBusy.value = false
+    setTimeout(() => { if (!importBusy.value) { importPercent.value = 0; importStage.value = '' } }, 1200)
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('coomi:files-imported', onFilesImported)
+  void load()
+  void loadServers()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('coomi:files-imported', onFilesImported)
+})
 
 async function openImport() {
   if (tab.value === 'mcp') {
@@ -478,10 +558,16 @@ async function openImport() {
     notice.value = ''
     return
   }
-  // Skill 文件导入：系统文件选择器，选 zip 由引擎解包安装
-  notice.value = '请选择 Skill 包（zip 文件）'
+  notice.value = '请选择 Skill 包（.zip 文件）'
   importError.value = ''
-  window.CoomiAndroid?.importFiles?.()
+  if (!window.CoomiAndroid?.importFiles) {
+    importError.value = '当前环境不支持原生文件选择（请在 Android App 内使用）'
+    return
+  }
+  pendingSkillImport = true
+  importStage.value = '等待选择 .zip 文件…'
+  importPercent.value = 10
+  window.CoomiAndroid.importFiles()
 }
 
 async function submitCustomMcp() {
@@ -514,13 +600,48 @@ async function submitCustomMcp() {
   }
 }
 
-function goDashboard() { goBack(router, 'dashboard') }
+function goDashboard() { goBack(router, '/') }
 </script>
 
 <template>
   <div class="page">
-    <PageHead title="拓展管理" @back="goDashboard" />
+    <PageHead title="拓展与能力" @back="goDashboard" />
     <main class="body">
+      <!-- 内置能力与工作台（原侧边栏预览/扩展入口统一收敛于此） -->
+      <section class="builtin-cap-sec" aria-label="内置能力与工作台">
+        <p class="builtin-cap-label">内置能力与工作台</p>
+        <div class="builtin-cap-grid">
+          <button class="builtin-cap-card" type="button" @click="router.push('/studio')">
+            <span class="builtin-cap-icon"><CoomiIcon name="sparkle" :size="18" /></span>
+            <span class="builtin-cap-text">
+              <span class="builtin-cap-title">AI 工作室·预览</span>
+              <span class="builtin-cap-desc">多角色智能体定制</span>
+            </span>
+          </button>
+          <button class="builtin-cap-card" type="button" @click="router.push('/collab')">
+            <span class="builtin-cap-icon"><CoomiIcon name="team" :size="18" /></span>
+            <span class="builtin-cap-text">
+              <span class="builtin-cap-title">协同工作台·预览</span>
+              <span class="builtin-cap-desc">多 Agent 协同调度</span>
+            </span>
+          </button>
+          <button class="builtin-cap-card" type="button" @click="router.push('/im')">
+            <span class="builtin-cap-icon"><CoomiIcon name="chat" :size="18" /></span>
+            <span class="builtin-cap-text">
+              <span class="builtin-cap-title">群聊</span>
+              <span class="builtin-cap-desc">多角色群聊讨论室</span>
+            </span>
+          </button>
+          <button class="builtin-cap-card" type="button" @click="router.push('/browser')">
+            <span class="builtin-cap-icon"><CoomiIcon name="globe" :size="18" /></span>
+            <span class="builtin-cap-text">
+              <span class="builtin-cap-title">浏览器</span>
+              <span class="builtin-cap-desc">内置网页交互预览</span>
+            </span>
+          </button>
+        </div>
+      </section>
+
       <!-- 一级：已安装 | 仓库 | 市场 -->
       <div class="seg" role="tablist">
         <button class="segitem" :class="{ on: scope === 'installed' }" @click="switchScope('installed')">
@@ -546,11 +667,22 @@ function goDashboard() { goBack(router, 'dashboard') }
           <CoomiIcon name="wrench" :size="15" />Skills
           <span class="cnt">{{ skillsCount }}</span>
         </button>
-        <button class="import-btn" type="button" @click="openImport">
+        <button class="import-btn" type="button" :disabled="importBusy" @click="openImport">
           <CoomiIcon :name="tab === 'mcp' ? 'plug' : 'wrench'" :size="14" />
           {{ tab === 'mcp' ? '自定义 MCP' : '导入 Skill 文件' }}
         </button>
       </div>
+
+      <div v-if="importPercent > 0 || importStage" class="install-progress">
+        <div class="install-progress-head">
+          <span>{{ importStage || '安装中…' }}</span>
+          <span v-if="importPercent > 0">{{ importPercent }}%</span>
+        </div>
+        <div class="install-progress-track">
+          <div class="install-progress-fill" :style="{ width: importPercent + '%' }" />
+        </div>
+      </div>
+      <p v-if="importError && !customMcp" class="form-error import-err-banner">{{ importError }}</p>
 
       <div v-if="customMcp" class="custom-mcp-form">
         <p class="form-title">自定义 MCP</p>
@@ -874,7 +1006,51 @@ function goDashboard() { goBack(router, 'dashboard') }
   padding: 14px 12px calc(var(--safe-bottom) + 24px);
   -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain;
 }
+.builtin-cap-sec { margin-bottom: 14px; }
+.builtin-cap-label { margin: 2px 4px 8px; font-size: 12px; font-weight: 600; color: var(--text-3); }
+.builtin-cap-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.builtin-cap-card {
+  display: flex; align-items: center; gap: 10px; min-width: 0; padding: 10px 11px;
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--bg); box-shadow: var(--shadow-1); text-align: left;
+}
+.builtin-cap-card:active { background: var(--fill); }
+.builtin-cap-icon {
+  display: grid; place-items: center; flex-shrink: 0;
+  width: 34px; height: 34px; border-radius: 10px;
+  background: var(--blue-soft); color: var(--blue);
+}
+.builtin-cap-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.builtin-cap-title { font-size: 13.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.builtin-cap-desc { font-size: 11.5px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tabs { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
+.install-progress {
+  margin: -2px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg);
+}
+.install-progress-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 7px;
+  color: var(--text-2);
+  font-size: 12.5px;
+}
+.install-progress-track {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--fill-strong);
+  overflow: hidden;
+}
+.install-progress-fill {
+  height: 100%;
+  border-radius: 2px;
+  background: var(--blue);
+  transition: width .25s ease;
+}
+.import-err-banner { margin: -2px 0 12px; }
 .import-btn {
   margin-left: auto; display: inline-flex; align-items: center; gap: 5px;
   height: 34px; padding: 0 12px; border-radius: var(--r-pill);

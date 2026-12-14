@@ -361,8 +361,17 @@ impl SessionStore {
             let Ok(bytes) = fs::read(entry.path()) else {
                 continue;
             };
-            let Ok(session) = serde_json::from_slice::<Session>(&bytes) else {
-                continue;
+            // 解析失败时降级为只读索引，不再让长会话或截断文件从列表静默消失。
+            let session = match serde_json::from_slice::<Session>(&bytes) {
+                Ok(session) => session,
+                Err(error) => {
+                    eprintln!(
+                        "[session] 会话文件解析失败，降级为只读索引：{}（{}）",
+                        entry.path().display(),
+                        error
+                    );
+                    degraded_summary(&entry.path())
+                }
             };
             if let Some(filter) = &canonical_filter
                 && session.cwd.canonicalize().ok().as_ref() != Some(filter)
@@ -404,6 +413,49 @@ impl SessionStore {
 
     fn path(&self, id: Uuid) -> PathBuf {
         self.directory.join(format!("{id}.json"))
+    }
+}
+
+/// 解析失败时的降级只读索引：从文件名推导 id、从 mtime 推导更新时间，
+/// 让损坏或超大会话文件仍然在侧边栏可见、可处理，而不会“凭空消失”。
+fn degraded_summary(path: &Path) -> Session {
+    let id = path
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .unwrap_or_else(Uuid::nil);
+    let updated_at = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|duration| {
+            chrono::DateTime::<Utc>::from_timestamp(
+                duration.as_secs() as i64,
+                duration.subsec_nanos(),
+            )
+        })
+        .unwrap_or_else(Utc::now);
+    Session {
+        parent_session_id: None,
+        id,
+        provider_id: String::new(),
+        model: String::new(),
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        created_at: updated_at,
+        updated_at,
+        messages: Vec::new(),
+        usage: TokenUsage::default(),
+        mode: SessionMode::Agent,
+        title: "（会话文件损坏，仅保留索引）".to_owned(),
+        title_manually_set: false,
+        pinned: false,
+        summary: "这个会话的文件无法解析，但记录仍在磁盘上。可以检查、导出或清理。".to_owned(),
+        context: ContextState::default(),
+        plan: None,
+        loop_state: None,
+        hooks_started: false,
+        completion_checked_turn: None,
+        archive: Vec::new(),
     }
 }
 
@@ -851,5 +903,19 @@ mod tests {
           assert_eq!(session.messages.len(), 2);
           assert_eq!(session.messages[0].content, "q1");
           assert_eq!(session.messages[1].content, "a1");
+      }
+
+      #[test]
+      fn list_degrades_corrupted_session_instead_of_hiding_it() {
+          let dir = tempfile::tempdir().expect("tempdir");
+          let store = SessionStore::new(dir.path());
+          let sessions_dir = dir.path().join("sessions");
+          fs::create_dir_all(&sessions_dir).expect("mkdir");
+          let broken_id = Uuid::new_v4();
+          fs::write(sessions_dir.join(format!("{broken_id}.json")), b"{broken json").expect("write");
+          let summaries = store.list(None).expect("list");
+          assert_eq!(summaries.len(), 1);
+          assert_eq!(summaries[0].id, broken_id);
+          assert!(summaries[0].title.contains("损坏"));
       }
   }

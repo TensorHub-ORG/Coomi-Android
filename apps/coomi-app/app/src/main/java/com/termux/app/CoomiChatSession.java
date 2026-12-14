@@ -39,11 +39,13 @@ import android.widget.Toast;
 
 import com.termux.BuildConfig;
 
+import app.coomi.CoomiAppearanceActivity;
+import app.coomi.CoomiBackupActivity;
 import app.coomi.CoomiConstants;
 import app.coomi.CoomiDemo;
 import app.coomi.CoomiEngineMonitor;
+import app.coomi.CoomiLauncherActivity;
 import app.coomi.CoomiService;
-import app.coomi.CoomiDashboardActivity;
 import app.coomi.CoomiSetupActivity;
 import app.coomi.CoomiTheme;
 import app.coomi.CoomiAccessibilityService;
@@ -52,6 +54,7 @@ import app.coomi.CoomiPowService;
 import app.coomi.ShizukuAccessController;
 import com.termux.R;
 import com.termux.shared.logger.Logger;
+import com.termux.shared.termux.TermuxConstants;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -82,7 +85,11 @@ public final class CoomiChatSession extends ContextWrapper {
     private String mLoadingMessage;
     private boolean mLoadingFailed;
     private Consumer<Activity> mRequestAction;
+    private long mRequestStartedAt;
     private WeakReference<CoomiChatRequestActivity> mRequestActivity = new WeakReference<>(null);
+    private long mLastBackPressAt;
+    private static final String COOMI_TUI_SESSION_NAME = "coomi";
+    private static final long REQUEST_STALE_MS = 8_000L;
     /** F8 语音陪伴 TTS：惰性初始化，speak 前按需创建；生命周期结束统一 shutdown。 */
     private TextToSpeech mTts;
     private String mTtsPending;
@@ -106,7 +113,31 @@ public final class CoomiChatSession extends ContextWrapper {
     public boolean isFloating() { return mFloating; }
     public boolean isLoaded() { return mPageFinished; }
     public boolean hasActivity() { return activity() != null; }
-    public boolean hasPendingRequest() { return mRequestAction != null || mRequestActivity.get() != null; }
+    public boolean hasPendingRequest() { return hasActiveRequest(); }
+
+    private boolean hasActiveRequest() {
+        CoomiChatRequestActivity host = mRequestActivity.get();
+        if (host != null && (host.isFinishing() || host.isDestroyed())) {
+            mRequestActivity.clear();
+            host = null;
+        }
+        if (mRequestAction != null && host == null
+            && System.currentTimeMillis() - mRequestStartedAt > REQUEST_STALE_MS) {
+            mRequestAction = null;
+            mRequestStartedAt = 0L;
+        }
+        return mRequestAction != null || host != null;
+    }
+
+    private void clearRequestLock() {
+        mRequestAction = null;
+        mRequestStartedAt = 0L;
+        CoomiChatRequestActivity host = mRequestActivity.get();
+        mRequestActivity.clear();
+        if (host != null && !host.isFinishing() && !host.isDestroyed()) {
+            host.finish();
+        }
+    }
 
     private CoomiActivity activity() {
         CoomiActivity host = mActivity.get();
@@ -131,8 +162,7 @@ public final class CoomiChatSession extends ContextWrapper {
         mActivity.clear();
         if (!mFloating) detachWebView();
         if (mWebContext.getBaseContext() == host) mWebContext.setBaseContext(getApplicationContext());
-        if (!changingConfigurations && !mFloating && mRequestAction == null
-            && mRequestActivity.get() == null) destroy();
+        if (!changingConfigurations && !mFloating && !hasActiveRequest()) destroy();
     }
 
     public void detachWebView() {
@@ -238,15 +268,16 @@ public final class CoomiChatSession extends ContextWrapper {
 
     private void withRequestActivity(Consumer<Activity> action) {
         runOnUiThread(() -> {
-            if (mRequestAction != null || mRequestActivity.get() != null) {
+            if (hasActiveRequest()) {
                 Toast.makeText(this, "请先完成当前系统操作", Toast.LENGTH_SHORT).show();
                 return;
             }
             mRequestAction = action;
+            mRequestStartedAt = System.currentTimeMillis();
             try {
                 startActivity(new Intent(this, CoomiChatRequestActivity.class));
             } catch (RuntimeException error) {
-                mRequestAction = null;
+                clearRequestLock();
                 cancelPendingRequest();
                 Toast.makeText(this, "无法打开系统窗口：" + error.getMessage(), Toast.LENGTH_LONG).show();
             }
@@ -257,9 +288,11 @@ public final class CoomiChatSession extends ContextWrapper {
         mRequestActivity = new WeakReference<>(host);
         Consumer<Activity> action = mRequestAction;
         mRequestAction = null;
+        mRequestStartedAt = 0L;
         if (action != null) {
             try { action.accept(host); }
             catch (RuntimeException error) {
+                clearRequestLock();
                 cancelPendingRequest();
                 Toast.makeText(this, "无法打开系统窗口：" + error.getMessage(), Toast.LENGTH_LONG).show();
                 host.finish();
@@ -269,7 +302,11 @@ public final class CoomiChatSession extends ContextWrapper {
 
     void releaseRequest(CoomiChatRequestActivity host, boolean changingConfigurations, boolean delivered) {
         if (mRequestActivity.get() == host) mRequestActivity.clear();
-        if (!changingConfigurations && !delivered) cancelPendingRequest();
+        if (!changingConfigurations && !delivered) {
+            mRequestAction = null;
+            mRequestStartedAt = 0L;
+            cancelPendingRequest();
+        }
     }
 
     private void cancelPendingRequest() {
@@ -314,7 +351,11 @@ public final class CoomiChatSession extends ContextWrapper {
     private final ShizukuAccessController shizukuController = new ShizukuAccessController();
     private String pendingShizukuCommand;
     private final Runnable mExportTimeout = () -> {
-        if (mPendingExportRequestId == null) return;
+        clearRequestLock();
+        if (mPendingExportRequestId == null) {
+            clearPendingExport();
+            return;
+        }
         String requestId = mPendingExportRequestId;
         clearPendingExport();
         emitTransferProgress("导出失败：系统导出窗口 30 秒未响应", 0);
@@ -345,9 +386,17 @@ public final class CoomiChatSession extends ContextWrapper {
         } catch (Throwable ignored) {
             // PoW 服务不可用不影响其它功能，验证码登录会退回明确报错。
         }
-        startService(new Intent(this, CoomiEngineMonitor.class));
+        try {
+            startService(new Intent(this, CoomiEngineMonitor.class));
+        } catch (RuntimeException restricted) {
+            Logger.logWarn(LOG_TAG, "Cannot start CoomiEngineMonitor directly: " + restricted.getMessage());
+        }
         Intent intent = new Intent(this, CoomiService.class);
-        startService(intent);
+        try {
+            startService(intent);
+        } catch (RuntimeException restricted) {
+            Logger.logWarn(LOG_TAG, "Cannot start CoomiService directly: " + restricted.getMessage());
+        }
         mBoundRequested = bindService(intent, mConnection, Context.BIND_AUTO_CREATE);
         if (!mBoundRequested) showFailure(getString(R.string.coomi_engine_exited), null);
     }
@@ -576,11 +625,10 @@ public final class CoomiChatSession extends ContextWrapper {
     private void showLoading(String text) { showState(text, false); }
 
     private void showFailure(String message, String detail) {
-        // 启动失败自动入队一条 startup_failure 反馈（去重；用户可在诊断页授权补传）。
+        // 引擎启动失败时弹出显式询问窗口，用户同意后才单次上报。
         final String reason = detail == null || detail.isEmpty() ? message : detail;
-        new Thread(() -> app.coomi.FeedbackManager.enqueueNativeError(
-            CoomiChatSession.this, "startup_failure", "引擎启动失败", reason, null),
-            "coomi-feedback-startup").start();
+        app.coomi.FeedbackManager.promptErrorReport(
+            CoomiChatSession.this, "startup_failure", "引擎启动失败", reason, true, false);
         showState(message, true);
     }
 
@@ -595,19 +643,21 @@ public final class CoomiChatSession extends ContextWrapper {
 
     public void openDashboard() {
         flush();
-        Intent intent;
         if (mIntent.getBooleanExtra(EXTRA_RETURN_TO_SETUP, false)) {
-            intent = new Intent(this, CoomiSetupActivity.class);
+            Intent intent = new Intent(this, CoomiSetupActivity.class);
             intent.putExtra(CoomiSetupActivity.EXTRA_START_STEP, CoomiConstants.STEP_AUTH);
             intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        } else {
-            intent = new Intent(this, CoomiDashboardActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            startActivity(intent);
+            CoomiActivity host = activity();
+            if (host != null) host.overridePendingTransition(
+                R.anim.coomi_activity_close_enter, R.anim.coomi_activity_close_exit);
+            return;
         }
-        startActivity(intent);
-        CoomiActivity host = activity();
-        if (host != null) host.overridePendingTransition(
-            R.anim.coomi_activity_close_enter, R.anim.coomi_activity_close_exit);
+        // 无控制台架构：所有旧控制台跳转统一导向应用内设置中心。
+        if (mWebView != null && mPageLoaded) {
+            runOnUiThread(() -> mWebView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('coomi:navigate',{detail:{route:'/settings'}}))", null));
+        }
     }
 
     /** 是否深色：按三档主题偏好（system 跟随系统）计算，Web 内容与原生状态栏共用。 */
@@ -684,46 +734,13 @@ public final class CoomiChatSession extends ContextWrapper {
             runOnUiThread(() -> setTtsRateInternal((float) rate));
         }
 
-        /** 报错反馈：返回设备与 App 诊断信息（不含对话内容、不含 API Key）。 */
-        @JavascriptInterface
-        public String getDiagnostics() {
-            return app.coomi.CoomiFeedbackClient.diagnostics(CoomiChatSession.this).toString();
-        }
-
-        /** 原生上报报错反馈：统一走 FeedbackManager（脱敏终检 + 环境补齐 + Outbox 兜底），
-         *  后台线程执行，绕过 WebView 跨域/CORS 限制。
-         *  完成回调 window.__coomiFeedbackResult(callbackId, {ok, status})。 */
-        @JavascriptInterface
-        public void sendFeedback(String json, String callbackId) {
-            new Thread(() -> {
-                String result;
-                try {
-                    JSONObject payload = new JSONObject(json);
-                    result = app.coomi.FeedbackManager.submit(CoomiChatSession.this, payload);
-                } catch (Exception error) {
-                    JSONObject fallback = new JSONObject();
-                    try {
-                        fallback.put("ok", false);
-                        fallback.put("error", String.valueOf(error.getMessage()));
-                    } catch (Exception ignored) {}
-                    result = fallback.toString();
-                }
-                final String feedbackResult = result;
-                runOnUiThread(() -> mWebView.evaluateJavascript(
-                    "window.__coomiFeedbackResult && window.__coomiFeedbackResult("
-                        + org.json.JSONObject.quote(callbackId) + ", "
-                        + org.json.JSONObject.quote(feedbackResult) + ")",
-                    null));
-            }).start();
-        }
-
-        /** 前端上报的运行时异常：弹原生「检测到异常」对话框，用户一键授权后立即采集上传。 */
+        /** 前端真实运行时异常：在当前任意前台界面弹出显式询问窗口，用户确认后单次上报。 */
         @JavascriptInterface
         public void reportError(String type, String title, String detail) {
-            runOnUiThread(() -> {
-                CoomiActivity host = activity();
-                if (host != null) host.showReportErrorDialog(type, title, detail);
-            });
+            CoomiActivity host = activity();
+            app.coomi.FeedbackManager.promptErrorReport(
+                host != null ? host : CoomiChatSession.this,
+                type, title, detail, false, false);
         }
 
         /** 当前主题档位（system/light/dark），前端初始化时同步。 */
@@ -1233,6 +1250,222 @@ public final class CoomiChatSession extends ContextWrapper {
             if (!CoomiAccessibilityService.isReady()) return "";
             return CoomiAccessibilityService.get().currentInputText();
         }
+
+        // ── 无控制台架构：统一设置中心原生桥接能力 ────────────────────────
+
+        @JavascriptInterface
+        public boolean isDemoMode() {
+            return CoomiDemo.isEnabled();
+        }
+
+        @JavascriptInterface
+        public int getEnginePort() {
+            return mCoomiService != null ? mCoomiService.getEnginePort() : CoomiConstants.DEFAULT_ENGINE_PORT;
+        }
+
+        @JavascriptInterface
+        public String getEngineLogTail(int lines) {
+            return CoomiService.readEngineLogTail(lines > 0 ? Math.min(lines, 500) : 120);
+        }
+
+        @JavascriptInterface
+        public boolean copyText(String text) {
+            if (text == null) return false;
+            runOnUiThread(() -> {
+                try {
+                    android.content.ClipboardManager cm =
+                        (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(android.content.ClipData.newPlainText("Coomi", text));
+                    }
+                } catch (Exception ignored) { }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void openTerminal() {
+            runOnUiThread(() -> {
+                if (CoomiDemo.isEnabled()) {
+                    Toast.makeText(CoomiChatSession.this, R.string.coomi_demo_dash_unavailable, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                try {
+                    Intent intent = new Intent(CoomiChatSession.this, TermuxActivity.class);
+                    intent.putExtra(TermuxConstants.TERMUX_PACKAGE_NAME + ".app.TERMUX_DIR", TermuxConstants.TERMUX_HOME_DIR_PATH);
+                    startActivity(intent);
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开终端：" + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openTui() {
+            runOnUiThread(() -> {
+                if (CoomiDemo.isEnabled()) {
+                    Toast.makeText(CoomiChatSession.this, R.string.coomi_demo_dash_unavailable, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                try {
+                    Intent terminal = new Intent(CoomiChatSession.this, TermuxActivity.class);
+                    terminal.putExtra(TermuxConstants.TERMUX_PACKAGE_NAME + ".app.TERMUX_DIR", TermuxConstants.TERMUX_HOME_DIR_PATH);
+                    startActivity(terminal);
+                    mHandler.postDelayed(() -> launchCoomiTui(), 1200);
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开 TUI：" + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openBackup() {
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(CoomiChatSession.this, CoomiBackupActivity.class));
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开备份与导入：" + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openPermissions() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(CoomiChatSession.this, CoomiLauncherActivity.class);
+                    intent.putExtra(CoomiLauncherActivity.EXTRA_SETTINGS_MODE, true);
+                    startActivity(intent);
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开权限引导：" + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openStorageSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName()));
+                    } else {
+                        intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:" + getPackageName()));
+                    }
+                    startActivity(intent);
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开手机存储权限设置", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openAppearanceSettings() {
+            runOnUiThread(() -> {
+                try {
+                    startActivity(new Intent(CoomiChatSession.this, CoomiAppearanceActivity.class));
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开高级外观定制：" + error.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openAppInfo() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + getPackageName()));
+                    startActivity(intent);
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, "无法打开系统应用信息", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openWebUiExternal() {
+            runOnUiThread(() -> {
+                if (CoomiDemo.isEnabled() || mCoomiService == null) {
+                    Toast.makeText(CoomiChatSession.this, R.string.coomi_demo_dash_unavailable, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                int port = mCoomiService.getEnginePort();
+                String token = mCoomiService.getEngineToken();
+                String url = "http://127.0.0.1:" + port + "/?token=" + token;
+                try {
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                } catch (Exception error) {
+                    Toast.makeText(CoomiChatSession.this, R.string.coomi_dash_toast_no_browser, Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void restartEngine() {
+            runOnUiThread(() -> {
+                if (CoomiDemo.isEnabled()) {
+                    Toast.makeText(CoomiChatSession.this, R.string.coomi_demo_dash_unavailable, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (mCoomiService == null) {
+                    Toast.makeText(CoomiChatSession.this, R.string.coomi_dash_toast_no_service, Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                Toast.makeText(CoomiChatSession.this, "正在重启引擎…", Toast.LENGTH_SHORT).show();
+                mCoomiService.restartEngine(result -> runOnUiThread(() -> {
+                    if (mDestroyed) return;
+                    if (result.success && mCoomiService != null) {
+                        int port = mCoomiService.getEnginePort();
+                        String token = mCoomiService.getEngineToken();
+                        String nextUrl = "http://127.0.0.1:" + port + "/?token=" + token + "#/settings";
+                        Toast.makeText(CoomiChatSession.this, R.string.coomi_dash_toast_started, Toast.LENGTH_SHORT).show();
+                        if (mWebView != null) mWebView.loadUrl(nextUrl);
+                    } else {
+                        Toast.makeText(CoomiChatSession.this,
+                            getString(R.string.coomi_dash_toast_start_failed, result.stderr),
+                            Toast.LENGTH_LONG).show();
+                    }
+                }));
+            });
+        }
+
+        @JavascriptInterface
+        public void stopEngine() {
+            runOnUiThread(() -> {
+                if (CoomiDemo.isEnabled() || mCoomiService == null) return;
+                mCoomiService.stopEngine(result -> runOnUiThread(() -> {
+                    if (result.success) {
+                        Toast.makeText(CoomiChatSession.this, R.string.coomi_dash_toast_stopped, Toast.LENGTH_SHORT).show();
+                    }
+                }));
+            });
+        }
+    }
+
+    private void launchCoomiTui() {
+        try {
+            Intent intent = new Intent();
+            intent.setClassName(this, TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE_NAME);
+            intent.setAction(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.ACTION_RUN_COMMAND);
+            intent.putExtra(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.EXTRA_COMMAND_PATH,
+                TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/bin/coomi");
+            intent.putExtra(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.EXTRA_ARGUMENTS,
+                new String[0]);
+            intent.putExtra(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.EXTRA_WORKDIR,
+                TermuxConstants.TERMUX_HOME_DIR_PATH);
+            intent.putExtra(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.EXTRA_SHELL_NAME,
+                COOMI_TUI_SESSION_NAME);
+            intent.putExtra(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.EXTRA_SHELL_CREATE_MODE,
+                "no-shell-with-name");
+            intent.putExtra(TermuxConstants.TERMUX_APP.RUN_COMMAND_SERVICE.EXTRA_SESSION_ACTION,
+                String.valueOf(TermuxConstants.TERMUX_APP.TERMUX_SERVICE.VALUE_EXTRA_SESSION_ACTION_SWITCH_TO_NEW_SESSION_AND_OPEN_ACTIVITY));
+            startService(intent);
+        } catch (Exception e) {
+            Logger.logError(LOG_TAG, "Failed to launch Coomi TUI: " + e.getMessage());
+        }
     }
 
     private boolean canDrawOverlays() {
@@ -1439,7 +1672,7 @@ public final class CoomiChatSession extends ContextWrapper {
     private static void copyStream(InputStream input, OutputStream output) throws Exception {
         byte[] buffer = new byte[128 * 1024];
         int count;
-        while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+        while ((count = input.read(buffer)) > 0) output.write(buffer, 0, count);
         output.flush();
     }
 
@@ -1507,10 +1740,29 @@ public final class CoomiChatSession extends ContextWrapper {
     }
 
     public void onBackPressed() {
-        if (mWebView == null || !mPageLoaded) { openDashboard(); return; }
+        if (mIntent.getBooleanExtra(EXTRA_RETURN_TO_SETUP, false)) {
+            openDashboard();
+            return;
+        }
+        if (mWebView == null || !mPageLoaded) {
+            handleRootBackPress();
+            return;
+        }
         mWebView.evaluateJavascript(
             "typeof window.__coomiHandleSystemBack==='function' && window.__coomiHandleSystemBack()",
-            value -> { if (!"true".equals(value)) openDashboard(); });
+            value -> { if (!"true".equals(value)) handleRootBackPress(); });
+    }
+
+    private void handleRootBackPress() {
+        long now = System.currentTimeMillis();
+        if (now - mLastBackPressAt < 2000L) {
+            mLastBackPressAt = 0L;
+            flush();
+            moveActivityToBackground();
+        } else {
+            mLastBackPressAt = now;
+            Toast.makeText(this, "再按一次返回桌面（引擎保持后台运行）", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void destroy() {

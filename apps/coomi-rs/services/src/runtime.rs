@@ -544,12 +544,83 @@ pub struct GuestFacts {
     pub error: Option<String>,
 }
 
-/// 在指定后端内实际执行一次探测：shell 可运行 + 工具链版本 + 挂载点可达。
+/// 在指定后端内实际执行一次探测：shell 可运行 + 工具链版本 + 挂载点可达（含外网连通性检查，供 runtime_doctor 使用）。
 pub async fn probe_guest_facts(
     backend: &impl RuntimeBackend,
     workspace: &Path,
 ) -> Result<GuestFacts> {
-    let script = r#"
+    probe_guest_facts_inner(backend, workspace, true).await
+}
+
+/// 进程级缓存的轻量环境事实探测（供每轮对话系统提示词使用）：
+/// 跳过阻断发消息的 5 秒外网 curl 探测，并在进程内按 `(runtime_root, version, workspace)` 缓存，
+/// 正常结果缓存 10 分钟、异常结果缓存 30 秒，消除每条消息前 2~6 秒的 Proot 冷启与网络阻塞。
+pub async fn probe_guest_facts_cached(
+    backend: &ProotLinuxBackend,
+    workspace: &Path,
+) -> Result<GuestFacts> {
+    let key = (
+        backend.runtime_root.clone(),
+        backend.version.clone(),
+        workspace.to_path_buf(),
+    );
+    if let Some(cached) = read_cached_guest_facts(&key) {
+        return Ok(cached);
+    }
+    let facts = probe_guest_facts_inner(backend, workspace, false).await?;
+    store_cached_guest_facts(key, &facts);
+    Ok(facts)
+}
+
+/// 用显式诊断（如 runtime_doctor）得到的最新环境事实刷新进程级缓存。
+pub fn cache_guest_facts(backend: &ProotLinuxBackend, workspace: &Path, facts: &GuestFacts) {
+    let key = (
+        backend.runtime_root.clone(),
+        backend.version.clone(),
+        workspace.to_path_buf(),
+    );
+    store_cached_guest_facts(key, facts);
+}
+
+type GuestFactsCacheKey = (PathBuf, String, PathBuf);
+type GuestFactsCacheMap = std::collections::HashMap<GuestFactsCacheKey, (GuestFacts, std::time::Instant)>;
+
+fn guest_facts_cache() -> &'static std::sync::Mutex<GuestFactsCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<GuestFactsCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn read_cached_guest_facts(key: &GuestFactsCacheKey) -> Option<GuestFacts> {
+    let guard = guest_facts_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (facts, recorded_at) = guard.get(key)?;
+    let ttl = if facts.sh && facts.workspace && facts.error.is_none() {
+        Duration::from_secs(600)
+    } else {
+        Duration::from_secs(30)
+    };
+    (recorded_at.elapsed() < ttl).then(|| facts.clone())
+}
+
+fn store_cached_guest_facts(key: GuestFactsCacheKey, facts: &GuestFacts) {
+    let mut guard = guest_facts_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.len() >= 32 && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, (facts.clone(), std::time::Instant::now()));
+}
+
+async fn probe_guest_facts_inner(
+    backend: &impl RuntimeBackend,
+    workspace: &Path,
+    check_network: bool,
+) -> Result<GuestFacts> {
+    let script = if check_network {
+        r#"
 echo "__sh__ok"
 test -d /workspace && echo "__workspace__ok" || echo "__workspace__missing"
 test -w /tmp && echo "__tmp__ok" || echo "__tmp__no"
@@ -557,14 +628,30 @@ if command -v python3 >/dev/null 2>&1; then echo "__python__$(python3 --version 
 if command -v git >/dev/null 2>&1; then echo "__git__$(git --version 2>&1 | head -1)"; fi
 if command -v node >/dev/null 2>&1; then echo "__node__$(node -v 2>&1 | head -1)"; fi
 if command -v curl >/dev/null 2>&1; then echo "__curl__$(curl --version 2>&1 | head -1)"; echo "__net__$(curl -sS -m 5 -o /dev/null -w '%{http_code}' https://coomi.septemc.com/ 2>&1)"; else echo "__net__no-curl"; fi
-"#;
+"#
+    } else {
+        r#"
+echo "__sh__ok"
+test -d /workspace && echo "__workspace__ok" || echo "__workspace__missing"
+test -w /tmp && echo "__tmp__ok" || echo "__tmp__no"
+if command -v python3 >/dev/null 2>&1; then echo "__python__$(python3 --version 2>&1 | head -1)"; fi
+if command -v git >/dev/null 2>&1; then echo "__git__$(git --version 2>&1 | head -1)"; fi
+if command -v node >/dev/null 2>&1; then echo "__node__$(node -v 2>&1 | head -1)"; fi
+if command -v curl >/dev/null 2>&1; then echo "__curl__$(curl --version 2>&1 | head -1)"; fi
+"#
+    };
+    let timeout = if check_network {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(6)
+    };
     let result = match backend.command_with_environment(
         workspace,
         "/bin/sh",
         &["-c".into(), script.trim().into()],
         &BTreeMap::new(),
     ) {
-        Ok(command) => command.output_limited(Duration::from_secs(20), 64 * 1024).await,
+        Ok(command) => command.output_limited(timeout, 64 * 1024).await,
         Err(error) => Err(error),
     };
     let mut facts = GuestFacts {
@@ -1288,5 +1375,46 @@ mod tests {
         assert_eq!(storage, ["/storage/emulated/0:/storage/emulated/0", "/sdcard:/sdcard", "/storage/emulated/0:/sdcard"]);
         assert!(!mounts.contains(&"/"));
         assert!(!mounts.contains(&"/storage:/storage"));
+    }
+
+    #[tokio::test]
+    async fn cached_guest_facts_returns_warm_entry_without_spawning_proot() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let backend = ProotLinuxBackend {
+            runtime_root: dir.path().join("runtime-v2"),
+            version: "v-cache-test".into(),
+        };
+        let seeded = GuestFacts {
+            backend: "proot_linux".into(),
+            sh: true,
+            python: Some("Python 3.12.0".into()),
+            git: Some("git version 2.43".into()),
+            node: None,
+            curl: Some("curl 8.5".into()),
+            network: None,
+            workspace: true,
+            tmp_writable: true,
+            error: None,
+        };
+        cache_guest_facts(&backend, &ws, &seeded);
+        // Even though no proot binary exists in tempdir, cached probe returns immediately!
+        let got = probe_guest_facts_cached(&backend, &ws)
+            .await
+            .expect("cached hit");
+        assert!(got.sh);
+        assert_eq!(got.python.as_deref(), Some("Python 3.12.0"));
+        assert!(got.error.is_none());
+
+        // Different version key does not collide with the cached entry
+        let other = ProotLinuxBackend {
+            runtime_root: dir.path().join("runtime-v2"),
+            version: "v-other".into(),
+        };
+        let miss = probe_guest_facts_cached(&other, &ws)
+            .await
+            .expect("fallback error facts");
+        assert!(!miss.sh);
+        assert!(miss.error.is_some());
     }
 }

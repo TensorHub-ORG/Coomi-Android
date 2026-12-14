@@ -141,8 +141,6 @@ public class CoomiLauncherActivity extends Activity {
                 .edit().putBoolean(PREF_CONTINUE, true).apply();
             mContinuePersisted = true;
             if (mSettingsMode) {
-                startActivity(new Intent(this, CoomiDashboardActivity.class)
-                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
                 finish();
                 return;
             }
@@ -427,12 +425,12 @@ public class CoomiLauncherActivity extends Activity {
     // ── Routing ──
 
     private void checkAndRoute() {
-        // 演示包：不查 bootstrap、不查原生引擎、不查 API Key —— 走完引导就进仪表盘。
+        // 演示包：不查 bootstrap、不查原生引擎、不查 API Key —— 走完引导直达对话界面。
         if (CoomiDemo.isEnabled()) {
             mStatusText.setText(R.string.coomi_demo_routing);
             Intent demoIntent;
             if (CoomiDemo.isOnboarded(this)) {
-                demoIntent = new Intent(this, CoomiDashboardActivity.class);
+                demoIntent = new Intent(this, com.termux.app.CoomiActivity.class);
             } else {
                 demoIntent = new Intent(this, CoomiSetupActivity.class);
                 demoIntent.putExtra(CoomiSetupActivity.EXTRA_START_STEP, CoomiConstants.STEP_DEPLOY);
@@ -469,12 +467,10 @@ public class CoomiLauncherActivity extends Activity {
             return;
         }
 
-        // 批次七 #21：尊重「启动到对话页」设置（CoomiHomePreference.home_route）——
-        // 设为 chat 的设备冷启动直达对话页；默认仍进控制台。
-        boolean chatHome = CoomiHomePreference.isChatHome(this);
-        Logger.logInfo(LOG_TAG, "All ready, routing to " + (chatHome ? "chat" : "dashboard"));
+        // 箱庭无控制台架构：启动直达会话主界面。
+        Logger.logInfo(LOG_TAG, "All ready, routing directly to chat");
         mStatusText.setText(R.string.coomi_starting);
-        Intent intent = new Intent(this, chatHome ? com.termux.app.CoomiActivity.class : CoomiDashboardActivity.class);
+        Intent intent = new Intent(this, com.termux.app.CoomiActivity.class);
         startActivity(intent);
         finish();
     }

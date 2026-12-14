@@ -100,6 +100,7 @@ h2 { font-size: 16px; color: var(--text); }
 .select-all-box { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--border-strong); border-radius: 5px; }
 .select-all.on .select-all-box { border-color: var(--blue); background: var(--blue); color: #fff; }
 .models { flex: 1 1 auto; min-height: 0; margin-top: 8px; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+.models::-webkit-scrollbar-track { margin-block: 6px; }
 .model-row { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 7px 3px; text-align: left; }
 .model-row:active { background: var(--fill); }
 .model-row code { min-width: 0; overflow-wrap: anywhere; font-family: var(--font-mono); font-size: 12.5px; color: var(--text); }

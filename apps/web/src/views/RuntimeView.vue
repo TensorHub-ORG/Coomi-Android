@@ -132,8 +132,12 @@ const rows = computed(() => {
     { k: '事件通道', v: connection.label, mono: false },
   ]
 })
-// 从控制台进入：返回统一回控制台（浏览器环境回聊天主页）
-function goDashboard() { goBack(router, 'dashboard') }
+const hasNative = typeof window !== 'undefined' && !!window.CoomiAndroid
+function nativeRestartEngine() { window.CoomiAndroid?.restartEngine?.() }
+function nativeStopEngine() { window.CoomiAndroid?.stopEngine?.() }
+function nativeOpenTerminal() { window.CoomiAndroid?.openTerminal?.() }
+function nativeOpenTui() { window.CoomiAndroid?.openTui?.() }
+function goDashboard() { goBack(router, '/') }
 </script><template>
   <div class="page">
     <PageHead title="ProotLinux 环境" @back="goDashboard">
@@ -151,6 +155,13 @@ function goDashboard() { goBack(router, 'dashboard') }
           <span class="hlabel">{{ state.label }}</span>
           <span class="hdesc">{{ state.desc }}</span>
         </span>
+      </div>
+
+      <div v-if="hasNative" class="native-engine-ops">
+        <button type="button" class="op-btn primary" @click="nativeRestartEngine">重启引擎</button>
+        <button type="button" class="op-btn danger" @click="nativeStopEngine">停止引擎</button>
+        <button type="button" class="op-btn" @click="nativeOpenTerminal">Termux 终端</button>
+        <button type="button" class="op-btn" @click="nativeOpenTui">Coomi TUI</button>
       </div>
 
       <p class="sec-label">运行时</p>
@@ -218,6 +229,17 @@ function goDashboard() { goBack(router, 'dashboard') }
 .htxt { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .hlabel { font-size: 16px; font-weight: 650; color: var(--text); }
 .hdesc { font-size: 12.8px; line-height: 1.55; color: var(--text-2); }
+.native-engine-ops {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px;
+}
+.op-btn {
+  min-height: 40px; padding: 0 12px; border-radius: var(--r-md);
+  border: 1px solid var(--border); background: var(--bg); color: var(--text);
+  font-size: 13.5px; font-weight: 600; box-shadow: var(--shadow-1);
+}
+.op-btn:active { background: var(--fill); }
+.op-btn.primary { background: var(--blue-soft); border-color: var(--blue-border); color: var(--blue); }
+.op-btn.danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
 
 .sec-label { margin: 16px 0 0; }
 .group { border-radius: var(--r-card); background: var(--bg); box-shadow: var(--shadow-1); overflow: hidden; }

@@ -76,8 +76,6 @@ public class CoomiDashboardActivity extends Activity {
     private View mBackupButton;
     private View mMaintenanceButton;
     private View mUsageButton;
-    private View mFeedbackButton;
-    private View mUxProgramButton;
     private String mAppliedThemeMode;
     private String mAppliedAppearanceSignature;
 
@@ -142,8 +140,6 @@ public class CoomiDashboardActivity extends Activity {
         mBackupButton = findViewById(R.id.btn_backup_data);
         mMaintenanceButton = findViewById(R.id.btn_maintenance);
         mUsageButton = findViewById(R.id.btn_usage);
-        mUxProgramButton = findViewById(R.id.btn_ux_program);
-        mFeedbackButton = findViewById(R.id.btn_feedback);
         mPermissionSettingsButton = findViewById(R.id.btn_permission_settings);
         mStorageSettingsButton = findViewById(R.id.btn_storage_settings);
         mAppearanceButton = findViewById(R.id.btn_appearance);
@@ -176,9 +172,6 @@ public class CoomiDashboardActivity extends Activity {
             startActivity(new Intent(this, CoomiBackupActivity.class)));
         mMaintenanceButton.setOnClickListener(v -> openCoomiRoute("#/maintenance"));
         mUsageButton.setOnClickListener(v -> openCoomiRoute("#/usage"));
-        mFeedbackButton.setOnClickListener(v ->
-            startActivity(new Intent(this, CoomiFeedbackActivity.class)));
-        mUxProgramButton.setOnClickListener(v -> openCoomiRoute("#/ux-program"));
         findViewById(R.id.btn_prompt_library).setOnClickListener(v -> openCoomiRoute("#/prompts"));
         findViewById(R.id.btn_notes).setOnClickListener(v -> openCoomiRoute("#/notes"));
         mPermissionSettingsButton.setOnClickListener(v -> openPermissionSettings());
@@ -462,8 +455,6 @@ public class CoomiDashboardActivity extends Activity {
         openCoomiRoute("#/runtime");
     }
 
-    /** Collect a proactive suggestion or issue without including conversations or credentials.
-     *  主动反馈已迁移至「问题反馈与诊断」二级页（CoomiFeedbackActivity）。 */
     /** 检查更新：进入二级页面（正式/测试通道），页面内发起下载与安装。 */
     private void checkUpdate() {
         openCoomiRoute("#/updates");

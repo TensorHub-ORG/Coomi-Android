@@ -1,8 +1,8 @@
 # Coomi
 
-> **当前源码版本：v1.5.0-test.5（测试版）· 最新稳定版：v1.4.9-fix.6**（Android ARM64）· [下载稳定版 APK](https://gh-proxy.com/https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.4.9-fix.6/Coomi-Android-arm64-v1.4.9-fix.6.apk) · [GitHub Releases](https://github.com/TensorHub-ORG/Coomi-Android/releases) · [官网](https://coomi.septemc.com/)
+> **当前稳定版：v1.5.0**（Android ARM64，构建号 96）· [下载 APK（GitHub 镜像）](https://gh-proxy.com/https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0/Coomi-Android-arm64-v1.5.0.apk) · [GitHub 原址](https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0/Coomi-Android-arm64-v1.5.0.apk) · [服务器直链](https://updates.septemc.com/coomi/android/Coomi-Android-arm64-v1.5.0.apk) · [官网](https://coomi.septemc.com/)
 >
-> v1.5.0-test.5 测试内容：指令确认、计划进度、推理关闭档、终端黑白双主题、MCP 可视化配置与 GitHub 更新源等。测试版可能不稳定，不替代稳定版下载。
+> v1.5.0 稳定版亮点：多模型流式与推理协议 4 层兼容修复、引擎探测预热与连接池提速、全新会话主界面与紧凑侧栏、输入框目录槽与独立权限胶囊、统一蓝色工具卡与瀑布流底框开关、隐私精简、MCP 可视化配置与自动化工作流。
 
 <table align="center">
   <tr>
@@ -35,7 +35,7 @@
 </table>
 
 <p align="center">
-<img alt="source version" src="https://img.shields.io/badge/build-v1.5.0--test.4-2563eb?style=flat-square" />
+<img alt="source version" src="https://img.shields.io/badge/release-v1.5.0-2563eb?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-0f766e?style=flat-square" />
   <img alt="platform" src="https://img.shields.io/badge/platform-Android%207.0%2B-16a34a?style=flat-square&logo=android&logoColor=white" />
   <img alt="agent" src="https://img.shields.io/badge/agent-Coomi-7c3aed?style=flat-square" />
@@ -69,7 +69,7 @@ Coomi 是一款面向 Android 的 AI Agent 工作环境。可以用于手机上�
 
 ## 快速开始
 
-1. 从 [GitHub Releases](https://github.com/TensorHub-ORG/Coomi-Android/releases) 或[官网](https://coomi.septemc.com/)下载最新稳定版 APK（`Coomi-Android-arm64-v1.4.9-fix.6.apk`），安装到 Android 7.0+ 的 ARM64 设备。
+1. 从 [GitHub Releases](https://github.com/TensorHub-ORG/Coomi-Android/releases) 或[官网](https://coomi.septemc.com/)下载最新稳定版 APK（`Coomi-Android-arm64-v1.5.0.apk`），安装到 Android 7.0+ 的 ARM64 设备。
 2. 打开 App，完成引导：配置模型服务商（Provider）与 API Key，或先跳过、稍后在「对话设置 → Provider 配置」中填写。
 3. 进入对话界面，向 Agent 下达任务——它可以执行命令、读写文件、识别图片、管理 SKILL/MCP。
 

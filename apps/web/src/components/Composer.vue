@@ -8,19 +8,24 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { PERMISSION_MODES, REASONING_EFFORTS, useConfigStore } from '@/stores/config'
 import { completePendingFileTransfer, useSessionStore } from '@/stores/session'
+import { useSessionsStore } from '@/stores/sessions'
 import { settingsTab } from '@/stores/viewState'
 import { useRouter } from 'vue-router'
 import { pushTrace, setControlModeActive } from '@/bridge/controlFloat'
+import { isDemoMode } from '@/bridge/demoMode'
 import { MorphIcon } from 'morphicons/vue'
 import { gsap, prefersReducedMotion } from '@/composables/useGsap'
 import { Menu, ChevronUp, Plus, X } from 'lucide'
 import CoomiIcon from './CoomiIcon.vue'
 import AttachmentStrip from './AttachmentStrip.vue'
+import ReasoningEffortSlider from './ReasoningEffortSlider.vue'
 import { normalizeAttachments, type ChatAttachment } from '@/utils/attachments'
+import { formatCwdShort, pickDirectory } from '@/utils/folderPicker'
 import { registerOverlay, unregisterOverlay } from '@/bridge/overlayStack'
 
 const emit = defineEmits<{ (e: 'modes-open', open: boolean): void }>()
 const session = useSessionStore()
+const sessions = useSessionsStore()
 const config = useConfigStore()
 const router = useRouter()
 
@@ -76,18 +81,45 @@ const showStop = computed(() => session.isBusy && !canSend.value)
  * 点击后向上展开（Morphicons 把三横杠变形成向上箭头 + 面板上升）。
  */
 const barOpen = ref(false)
+const permOpen = ref(false)
 const barIcon = ref(Menu)
 const quickIcon = computed(() => quickOpen.value ? X : Plus)
+let permCloseTimer: ReturnType<typeof setTimeout> | null = null
+
+function closeModes() {
+  barOpen.value = false
+  barIcon.value = Menu
+}
+function closePerm() {
+  if (permCloseTimer) { clearTimeout(permCloseTimer); permCloseTimer = null }
+  permOpen.value = false
+}
 function toggleBar() {
-  barOpen.value = !barOpen.value
+  const next = !barOpen.value
+  if (next) {
+    closePerm()
+    quickOpen.value = false
+  }
+  barOpen.value = next
   barIcon.value = barOpen.value ? ChevronUp : Menu
+}
+function togglePerm() {
+  const next = !permOpen.value
+  if (next) {
+    closeModes()
+    quickOpen.value = false
+  }
+  if (permCloseTimer) { clearTimeout(permCloseTimer); permCloseTimer = null }
+  permOpen.value = next
 }
 
 /** 模式面板：原大小按钮从模式键位置模糊分裂展开（stagger），收回时聚拢消失。 */
 const modePopEl = ref<HTMLElement | null>(null)
+watch([barOpen, permOpen], ([modes, perm]) => {
+  emit('modes-open', modes || perm)
+})
 watch(barOpen, (open) => {
-  emit('modes-open', open)
-  if (open) registerOverlay('composer-modes', () => { barOpen.value=false; barIcon.value=Menu })
+  if (open) registerOverlay('composer-modes', closeModes)
   else unregisterOverlay('composer-modes')
   const panel = modePopEl.value
   if (!panel) return
@@ -110,7 +142,12 @@ watch(barOpen, (open) => {
     })
   }
 }, { flush: 'post' })
+watch(permOpen, (open) => {
+  if (open) registerOverlay('composer-perm', closePerm)
+  else unregisterOverlay('composer-perm')
+})
 const modeLabel = computed(() => PERMISSION_MODES.find(m => m.mode === config.permissionMode)?.label ?? '')
+const permIndex = computed(() => Math.max(0, PERMISSION_MODES.findIndex(m => m.mode === config.permissionMode)))
 const providerReady = computed(() => config.providers.some(provider => (
   provider.id === config.activeId
   && provider.models.length > 0
@@ -173,8 +210,6 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 const modeNotice = ref('')
-// 推理强度粒子数量（1.4.8 的 effort 特效，档位越高粒子越多）。
-const EFFORT_PARTICLES = { off: 0, auto: 3, low: 2, medium: 4, high: 6, xhigh: 8 } as const
 let modeNoticeTimer: ReturnType<typeof setTimeout> | null = null
 function flashModeNotice(text: string) {
   modeNotice.value = text
@@ -183,7 +218,7 @@ function flashModeNotice(text: string) {
 }
 function openOverloadSettings() {
   modeNotice.value = ''; barOpen.value = false
-  settingsTab.value = 'link'
+  settingsTab.value = 'chat'
   void router.push('/settings#overload-model')
 }
 function cycleProductionMode() {
@@ -197,7 +232,19 @@ function cycleProductionMode() {
 }
 function toggleProductionMode() { cycleProductionMode() }
 
-  function cycleMode() { session.setPermissionMode(config.cyclePermissionMode()) }
+function selectPermissionMode(mode: (typeof PERMISSION_MODES)[number]['mode']) {
+  const changed = config.permissionMode !== mode
+  if (changed) session.setPermissionMode(mode)
+  if (permCloseTimer) { clearTimeout(permCloseTimer); permCloseTimer = null }
+  if (!changed || prefersReducedMotion() || config.allAnimationsOff || !config.sendMorphAnimation) {
+    permOpen.value = false
+    return
+  }
+  permCloseTimer = setTimeout(() => {
+    permCloseTimer = null
+    permOpen.value = false
+  }, 180)
+}
 
 async function insert(t: string) {
   text.value = text.value.trim() ? text.value.replace(/\s+$/, '') + '\n' + t : t
@@ -251,7 +298,14 @@ async function confirmCommand() {
   try { await request.run() } catch { /* 动作自身会给出提示 */ }
 }
 
-function toggleQuick() { quickOpen.value = !quickOpen.value }
+function toggleQuick() {
+  const next = !quickOpen.value
+  if (next) {
+    closeModes()
+    closePerm()
+  }
+  quickOpen.value = next
+}
 const controlMode = ref(false)
 const riskConfirm = ref(false)
 watch(riskConfirm, open => {
@@ -416,16 +470,63 @@ function onPrefillDraft(event: Event) {
   attachments.value = normalizeAttachments((detail.attachments ?? []).map(item => item.path))
   void nextTick(autoGrow)
 }
+const keyboardOpen = ref(false)
+let transferClearTimer: ReturnType<typeof setTimeout> | null = null
+const activeCwd = computed(() => session.cwd || sessions.currentCwd || '')
+const cwdShort = computed(() => formatCwdShort(activeCwd.value, 28))
+const dockCollapsed = computed(() => quickOpen.value || barOpen.value || permOpen.value || keyboardOpen.value)
+
+function syncKeyboardState() {
+  const vv = window.visualViewport
+  if (!vv) { keyboardOpen.value = false; return }
+  keyboardOpen.value = (window.innerHeight - vv.height) > 140
+}
+
+function flashStatus(msg: string) {
+  transferText.value = msg
+  transferProgress.value = 0
+  if (transferClearTimer) clearTimeout(transferClearTimer)
+  transferClearTimer = setTimeout(() => { transferText.value = ''; transferClearTimer = null }, 2600)
+}
+
+async function pickWorkspace() {
+  quickOpen.value = false
+  closeModes()
+  closePerm()
+  const picked = await pickDirectory(activeCwd.value)
+  if (!picked) return
+  if (isDemoMode()) {
+    session.cwd = picked
+    sessions.setCurrentCwd(picked)
+    flashStatus(`已切换工作目录：${formatCwdShort(picked, 24)}`)
+    return
+  }
+  const ok = await session.setSessionCwd(picked)
+  flashStatus(ok ? `已切换工作目录：${formatCwdShort(picked, 24)}` : '切换失败：目录不存在或引擎不可用')
+}
+
+function openWorkspaceFiles() {
+  quickOpen.value = false
+  closeModes()
+  closePerm()
+  window.dispatchEvent(new CustomEvent('coomi:open-context-tool', { detail: { tool: 'files' } }))
+}
+
 onMounted(() => {
   window.addEventListener('coomi:file-transfer-progress', onTransferProgress)
   window.addEventListener('coomi:files-imported', onFilesImported)
   window.addEventListener('coomi:file-exported', onFileExported)
   window.addEventListener('coomi:prefill-draft', onPrefillDraft)
   window.addEventListener('resize', autoGrow)
+  window.visualViewport?.addEventListener('resize', syncKeyboardState)
+  syncKeyboardState()
   loadDraft()
 })
 onBeforeUnmount(() => {
+  if (transferClearTimer) { clearTimeout(transferClearTimer); transferClearTimer = null }
+  if (permCloseTimer) { clearTimeout(permCloseTimer); permCloseTimer = null }
   unregisterOverlay('composer-modes')
+  unregisterOverlay('composer-perm')
   unregisterOverlay('composer-quick')
   unregisterOverlay('control-risk')
   window.removeEventListener('coomi:file-transfer-progress', onTransferProgress)
@@ -433,6 +534,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('coomi:file-exported', onFileExported)
   window.removeEventListener('coomi:prefill-draft', onPrefillDraft)
   window.removeEventListener('resize', autoGrow)
+  window.visualViewport?.removeEventListener('resize', syncKeyboardState)
   saveDraft()
 })
 
@@ -487,33 +589,35 @@ watch(attachments, () => {
       <button @click="session.cancelEditMessage()">取消编辑</button>
     </div>
     <div v-if="transferText" class="transfer">
-      <span>{{ transferText }}</span><progress :value="transferProgress" max="100" />
+      <span>{{ transferText }}</span><progress v-if="transferProgress > 0 && transferProgress < 100" :value="transferProgress" max="100" />
     </div>
-    <div v-if="quickOpen || session.lifeStatsOpen" class="quick-scrim" @click="quickOpen = false; session.lifeStatsOpen = false" />
+    <div v-if="quickOpen || barOpen || permOpen || session.lifeStatsOpen" class="quick-scrim" @click="quickOpen = false; closeModes(); closePerm(); session.lifeStatsOpen = false" />
     <div v-if="quickOpen" class="quick">
-      <p class="qhead reasoning-head">推理强度</p>
-      <div class="reasoning-options"><button v-for="item in REASONING_EFFORTS" :key="item.value" :data-effort="item.value" :class="{ selected: config.reasoningEffort === item.value }" @click="session.setReasoningEffort(item.value)">
-        <span v-if="config.reasoningEffort === item.value" class="effort-particles" aria-hidden="true">
-          <i v-for="n in EFFORT_PARTICLES[item.value]" :key="n" class="effort-particle" />
-        </span>
-        <span class="effort-label">{{ item.label }}</span>
-      </button></div>
-      <p class="qhead">本地能力</p>
-      <div class="local-actions">
-        <button class="qchip file" @click="insertSlash('/local_model ')"><CoomiIcon name="sparkle" :size="15" />本地模型</button>
-        <button class="qchip file" @click="insertSlash('/local_ocr ')"><CoomiIcon name="scan" :size="15" />本地 OCR</button>
-        <button class="qchip file" @click="insertSlash('/local_tts ')"><CoomiIcon name="volume" :size="15" />语音合成</button>
-        <button class="qchip file" @click="insertSlash('/ui_automation ')"><CoomiIcon name="cursor" :size="15" />UI 自动化</button>
-      </div>
-      <p class="qhead">指令</p>
-      <div v-if="hasNative" class="file-actions">
-        <button class="qchip file" @click="importFiles"><CoomiIcon name="fileRead" :size="15" />选择文件</button>
-        <button class="qchip file" @click="authorizeFolder"><CoomiIcon name="folder" :size="15" />授权目录</button>
-      </div>
-      <div class="slash-list">
-        <button v-for="c in SLASH_COMMANDS" :key="c.name" class="slash-item" @click="requestCommand(c)">
-          <code>{{ c.name }}</code><span>{{ c.desc }}</span>
-        </button>
+      <div class="quick-scroll">
+        <p class="qhead reasoning-head">推理强度</p>
+        <ReasoningEffortSlider
+          class="quick-effort"
+          :model-value="config.reasoningEffort"
+          :options="REASONING_EFFORTS"
+          @update:model-value="session.setReasoningEffort($event)"
+        />
+        <p class="qhead">本地能力</p>
+        <div class="local-actions">
+          <button class="qchip file" @click="insertSlash('/local_model ')"><CoomiIcon name="sparkle" :size="15" />本地模型</button>
+          <button class="qchip file" @click="insertSlash('/local_ocr ')"><CoomiIcon name="scan" :size="15" />本地 OCR</button>
+          <button class="qchip file" @click="insertSlash('/local_tts ')"><CoomiIcon name="volume" :size="15" />语音合成</button>
+          <button class="qchip file" @click="insertSlash('/ui_automation ')"><CoomiIcon name="cursor" :size="15" />UI 自动化</button>
+        </div>
+        <p class="qhead">指令</p>
+        <div v-if="hasNative" class="file-actions">
+          <button class="qchip file" @click="importFiles"><CoomiIcon name="fileRead" :size="15" />选择文件</button>
+          <button class="qchip file" @click="authorizeFolder"><CoomiIcon name="folder" :size="15" />授权目录</button>
+        </div>
+        <div class="slash-list">
+          <button v-for="c in SLASH_COMMANDS" :key="c.name" class="slash-item" @click="requestCommand(c)">
+            <code>{{ c.name }}</code><span>{{ c.desc }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -566,7 +670,7 @@ watch(attachments, () => {
       </div>
 
         <div class="bar">
-          <!-- 三横杠：模式按钮竖向折叠，点击向上展开面板 -->
+          <!-- 三横杠：模式按钮折叠，点击向上展开面板 -->
           <button class="pill bar-toggle" :class="{ on: barOpen }" @click="toggleBar" aria-label="更多模式" :aria-expanded="barOpen">
             <MorphIcon
               :icon="barIcon"
@@ -576,6 +680,25 @@ watch(attachments, () => {
               :reduced-motion="(config.sendMorphAnimation && !config.allAnimationsOff) ? 'never' : 'always'"
             />
             <span>模式</span>
+          </button>
+
+          <!-- 执行权限独立胶囊：常驻底栏可见，带下拉箭头直达 4 档切换 -->
+          <button
+            class="pill perm-toggle"
+            :class="{
+              open: permOpen,
+              on: permOpen || config.permissionMode === 'auto' || config.permissionMode === 'minimal',
+              'warn-on': config.permissionMode === 'full',
+            }"
+            type="button"
+            aria-label="执行权限"
+            aria-haspopup="listbox"
+            :aria-expanded="permOpen"
+            @click="togglePerm"
+          >
+            <CoomiIcon name="shield" :size="14" />
+            <span>{{ modeLabel }}</span>
+            <CoomiIcon name="chevronDown" :size="12" class="perm-chev" :class="{ open: permOpen }" />
           </button>
 
           <span class="spacer" />
@@ -604,18 +727,14 @@ watch(attachments, () => {
             <span v-for="ripple in sendRipples" :key="ripple" class="send-ripple" aria-hidden="true" @animationend.self="sendRipples = sendRipples.filter(value => value !== ripple)"><i /><i /></span>
           </button>
         </div>
-                <Transition name="mode-pop">
+        <Transition name="mode-pop">
           <div v-if="barOpen" ref="modePopEl" class="mode-pop" role="group" aria-label="模式选项">
             <button class="pill" :class="{ on: config.planMode }" @click="session.togglePlanMode()">
               <CoomiIcon name="target" :size="14" />
               <span>计划</span>
             </button>
-            <button class="pill" :class="{ on: config.permissionMode === 'auto' || config.permissionMode === 'minimal', 'warn-on': config.permissionMode === 'full' }" @click="cycleMode()">
-              <CoomiIcon name="shield" :size="14" />
-              <span>{{ modeLabel }}</span>
-            </button>
             <button class="pill production-pill" :class="{ on: config.productionMode !== 'normal', 'warn-on': config.productionMode === 'berserk' }" @click="toggleProductionMode()">
-              <CoomiIcon name="target" :size="14" />
+              <CoomiIcon name="bolt" :size="14" />
               <span>{{ config.productionMode !== 'normal' ? '超载' : '普通' }}</span>
             </button>
             <button class="pill control-pill" :class="{ on: controlMode }" @click="toggleControlMode()">
@@ -625,6 +744,58 @@ watch(attachments, () => {
           </div>
         </Transition>
 
+        <Transition name="mode-pop">
+          <div v-if="permOpen" class="perm-pop" role="listbox" aria-label="执行权限">
+            <div class="perm-track" :style="{ '--perm-idx': permIndex, '--perm-count': PERMISSION_MODES.length }">
+              <span class="perm-thumb" :class="{ warn: config.permissionMode === 'full' }" aria-hidden="true" />
+              <button
+                v-for="item in PERMISSION_MODES"
+                :key="item.mode"
+                type="button"
+                role="option"
+                class="perm-seg"
+                :class="{
+                  active: config.permissionMode === item.mode,
+                  warn: item.mode === 'full' && config.permissionMode === 'full',
+                }"
+                :aria-selected="config.permissionMode === item.mode"
+                @click="selectPermissionMode(item.mode)"
+              >
+                {{ item.label }}
+              </button>
+            </div>
+          </div>
+        </Transition>
+
+    </div>
+
+    <!-- 输入框下方工作目录条（参考 CoomiPlus：微微探出输入卡底部，键盘/面板展开时无缝收起） -->
+    <div class="dock-slot" :class="{ collapsed: dockCollapsed }">
+      <div class="dock-clip">
+        <div class="dock-meta">
+          <button
+            class="dock-chip cwd-chip"
+            :class="{ bound: Boolean(session.cwd) }"
+            type="button"
+            :title="activeCwd || '点击选择会话工作目录'"
+            @click="pickWorkspace"
+          >
+            <CoomiIcon name="folder" :size="13.5" class="cwd-ico" />
+            <span class="cwd-label">{{ cwdShort }}</span>
+            <CoomiIcon name="chevronDown" :size="11.5" class="cwd-chev" />
+          </button>
+          <button
+            class="dock-chip files-chip"
+            type="button"
+            aria-label="在快捷卡片中浏览工作区文件"
+            title="浏览工作区文件"
+            @click="openWorkspaceFiles"
+          >
+            <CoomiIcon name="fileRead" :size="12.5" />
+            <span>文件</span>
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- 控制模式风险确认浮层 -->
@@ -676,13 +847,6 @@ watch(attachments, () => {
   background: var(--bg); box-shadow: var(--shadow-2);
   display: flex; flex-direction: column; gap: 8px;
   animation: control-pop .2s cubic-bezier(.2,.9,.3,1.15) both;
-}
-@keyframes effort-particle-rise {
-  0%,100% { opacity:0; transform:translate3d(0,3px,0) scale(.45); }
-  22% { opacity:var(--particle-alpha); }
-  55% { opacity:calc(var(--particle-alpha) * .85); transform:translate3d(var(--drift-x), var(--particle-rise), 0) scale(1); }
-  80% { opacity:calc(var(--particle-alpha) * .4); }
-  100% { opacity:0; transform:translate3d(calc(var(--drift-x) * 1.6), calc(var(--particle-rise) * 1.5), 0) scale(.55); }
 }
 @keyframes control-pop { from { opacity: 0; transform: translateY(10px) scale(.96); } to { opacity: 1; transform: none; } }
 .risk-mask { position: fixed; inset: 0; z-index: 90; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; padding: 28px; }
@@ -744,11 +908,108 @@ watch(attachments, () => {
 
 .field {
   position: relative;
+  z-index: 2;
   padding: 4px 6px 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 26px;
+  border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
+  border-radius: 24px;
   background: var(--fill);
-  transition: border-color .16s;
+  background-image: linear-gradient(180deg, color-mix(in srgb, var(--bg) 52%, var(--fill)) 0%, var(--fill) 65%);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--bg) 82%, transparent), 0 2px 10px -6px rgba(23, 32, 54, .12);
+  transition: border-color .16s ease, background .16s ease, box-shadow .18s ease;
+}
+/* ── 输入框下方工作目录托槽（参考 CoomiPlus：从输入卡底部轻巧探出，展开键盘/面板时平滑折叠为 0） ── */
+.dock-slot {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-rows: 1fr;
+  margin-top: -12px;
+  opacity: 1;
+  transition: grid-template-rows 190ms cubic-bezier(.22, 1, .36, 1), margin-top 190ms cubic-bezier(.22, 1, .36, 1), opacity 140ms ease;
+}
+.dock-slot.collapsed {
+  grid-template-rows: 0fr;
+  margin-top: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.dock-clip {
+  min-height: 0;
+  overflow: hidden;
+}
+.dock-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: calc(100% - 26px);
+  margin: 0 auto;
+  padding: 15px 10px 5px;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-top: 0;
+  border-radius: 0 0 16px 16px;
+  background: color-mix(in srgb, var(--fill) 86%, var(--page));
+  box-shadow: 0 8px 18px -16px rgba(15, 23, 42, .45);
+}
+.dock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 560;
+  transition: background .12s ease, color .12s ease;
+}
+.dock-chip:active {
+  background: var(--fill-press);
+  color: var(--blue);
+}
+.cwd-chip {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: calc(100% - 64px);
+}
+.cwd-ico {
+  flex-shrink: 0;
+  color: var(--blue);
+  opacity: .88;
+}
+.cwd-chip.bound .cwd-ico {
+  opacity: 1;
+}
+.cwd-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.cwd-chev {
+  flex-shrink: 0;
+  color: var(--text-3);
+}
+.files-chip {
+  flex-shrink: 0;
+  color: var(--text-3);
+  padding: 2px 7px;
+  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  border-radius: 999px;
+}
+.files-chip:active {
+  background: var(--blue-soft);
+  border-color: var(--blue-border);
+  color: var(--blue);
+}
+@media (prefers-reduced-motion: reduce) {
+  .dock-slot { transition: none; }
 }
 .life-orbit {
   position: absolute; z-index: 2; top: -13px; left: 50%;
@@ -776,7 +1037,8 @@ watch(attachments, () => {
 .field:focus-within { border-color: var(--blue-border); background: var(--bg); }
 .field.busy { border-color: var(--border-strong); }
 
-.composer-content { max-height: 132px; overflow-y: auto; overflow-x: hidden; border-radius: 18px 18px 8px 8px; padding-top: 3px; scrollbar-width: thin; }
+.composer-content { max-height: 132px; overflow-y: auto; overflow-x: hidden; border-radius: 18px 18px 8px 8px; padding-top: 3px; }
+.composer-content::-webkit-scrollbar-track { margin: 14px 0 6px; }
 .composer-content :deep(.attachment-strip) { padding: 4px 6px; }
 .attachments { display:flex; flex-wrap:wrap; gap:6px; padding:7px 6px 2px; }
 .attachment { display:inline-flex; align-items:center; gap:5px; max-width:100%; height:30px; padding:0 7px 0 9px; border:1px solid var(--blue-border); border-radius:10px; background:var(--blue-soft); color:var(--blue); font-size:12px; }
@@ -787,14 +1049,11 @@ watch(attachments, () => {
   display: block; width: 100%; overflow-y: hidden;
   padding: 9px 10px 5px 6px; border: 0; background: none; outline: none; resize: none;
   font: inherit; font-size: 15.5px; line-height: 1.5; color: var(--text);
-  scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent;
 }
 .input.scrollable { overflow-y: auto; }
 .input::placeholder { color: var(--text-3); }
 .input:not(.scrollable)::-webkit-scrollbar { display: none; width: 0; }
-.input.scrollable::-webkit-scrollbar { width: 3px; }
-.input.scrollable::-webkit-scrollbar-track { margin-block: 12px 7px; background: transparent; }
-.input.scrollable::-webkit-scrollbar-thumb { border-radius: 3px; background: var(--border-strong); }
+.input.scrollable::-webkit-scrollbar-track { margin-block: 12px 7px; }
 
 .bar {
   display: flex; align-items: center; gap: 6px; padding: 2px 0 0 2px;
@@ -819,6 +1078,42 @@ watch(attachments, () => {
 .mode-pop-enter-from, .mode-pop-leave-to { opacity: 0; transform: translateY(4px) scale(.97); }
 .bar-toggle { flex-shrink: 0; }
 .bar-toggle.on { color: var(--blue); background: var(--blue-soft); }
+.perm-toggle { flex-shrink: 0; gap: 4px; padding: 0 10px 0 11px; }
+.perm-chev { opacity: .72; transition: transform .2s cubic-bezier(.22, .68, .19, 1); }
+.perm-chev.open { transform: rotate(180deg); opacity: 1; }
+.perm-pop {
+  position: absolute; z-index: 30; left: 10px; right: 10px; bottom: calc(100% + 10px);
+  padding: 5px;
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .08);
+}
+.perm-track {
+  position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: center; padding: 2px; border-radius: 12px; background: var(--fill);
+}
+.perm-thumb {
+  position: absolute; top: 2px; bottom: 2px; left: 2px;
+  width: calc((100% - 4px) / var(--perm-count, 4));
+  border-radius: 10px;
+  background: var(--blue-soft);
+  border: 1px solid var(--blue-border);
+  transform: translateX(calc(var(--perm-idx, 0) * 100%));
+  transition: transform .24s cubic-bezier(.22, 1.12, .36, 1), background .18s ease, border-color .18s ease;
+  pointer-events: none;
+}
+.perm-thumb.warn {
+  background: var(--orange-soft);
+  border-color: var(--orange-border);
+}
+.perm-seg {
+  position: relative; z-index: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; border: 0; border-radius: 10px; background: transparent;
+  font-size: 13px; font-weight: 560; color: var(--text-2);
+  transition: color .16s ease;
+}
+.perm-seg.active { color: var(--blue); font-weight: 650; }
+.perm-seg.active.warn { color: var(--orange); }
 .production-pill.on { color: #ff3b30; background: rgba(255, 59, 48, 0.12); }
 
 .act {
@@ -850,45 +1145,26 @@ watch(attachments, () => {
 @keyframes send-ripple-expand { 0% { opacity: .65; transform: scale(.8); } 100% { opacity: 0; transform: scale(2.6); } }
 @media (prefers-reduced-motion: reduce) { .send-ripple { display: none; } }
 
-/* 指令面板浮层：可滚动卡片 */
+/* 指令面板浮层：外层圆角裁剪 + 内层可滚动容器，确保滚动条严格收在圆角内侧 */
 .quick-scrim { position: fixed; inset: 0; z-index: 1; }
 .quick {
   position: absolute; z-index: 2; left: 10px; right: 10px; bottom: calc(100% + 4px);
-  max-height: min(56vh, 360px); overflow-y: auto;
-  padding: 10px 12px 12px;
+  display: flex; flex-direction: column;
+  max-height: min(56vh, 360px);
+  overflow: hidden;
   border: 1px solid var(--border); border-radius: var(--r-card);
   background: var(--bg); box-shadow: var(--shadow-2);
   animation: coomi-cascade .18s ease both;
 }
-.reasoning-head { margin-top: 3px; }
-.reasoning-options { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px; margin-bottom:8px; }
-.reasoning-options button { position:relative; min-width:0; height:32px; overflow:hidden; isolation:isolate; border-radius:7px; background:var(--fill); color:var(--text-2); font-size:12px; transition:background 160ms ease,color 160ms ease,box-shadow 160ms ease,transform 120ms ease; }
-.reasoning-options button.selected { background:color-mix(in srgb,var(--blue-soft) 84%,var(--bg)); color:var(--blue); font-weight:650; box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--blue) 13%,transparent); }
-.reasoning-options button:active { transform:scale(.96); }
-.effort-label { position:relative; z-index:2; }
-.effort-particles { position:absolute; z-index:1; inset:0; overflow:hidden; border-radius:inherit; pointer-events:none; }
-.effort-particle {
-  position:absolute; left:var(--px); top:var(--py); width:var(--particle-size); height:var(--particle-size);
-  border-radius:50%; background:color-mix(in srgb,var(--blue) 82%,white);
-  box-shadow:0 0 var(--particle-glow) color-mix(in srgb,var(--blue) 72%,transparent);
-  opacity:0; animation:effort-particle-rise var(--particle-speed) ease-in-out infinite;
+.quick-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 12px 12px;
+  -webkit-overflow-scrolling: touch;
 }
-.reasoning-options button[data-effort='auto'] { --particle-size:2px; --particle-glow:4px; --particle-alpha:.42; --particle-rise:-7px; --particle-speed:2.8s; }
-.reasoning-options button[data-effort='low'] { --particle-size:1.5px; --particle-glow:3px; --particle-alpha:.28; --particle-rise:-5px; --particle-speed:3.2s; }
-.reasoning-options button[data-effort='medium'] { --particle-size:2px; --particle-glow:4px; --particle-alpha:.48; --particle-rise:-7px; --particle-speed:2.7s; }
-.reasoning-options button[data-effort='high'] { --particle-size:2.5px; --particle-glow:5px; --particle-alpha:.68; --particle-rise:-9px; --particle-speed:2.25s; }
-.reasoning-options button[data-effort='xhigh'] { --particle-size:3px; --particle-glow:7px; --particle-alpha:.88; --particle-rise:-11px; --particle-speed:1.9s; }
-.effort-particle:nth-child(1) { --px:13%; --py:72%; --drift-x:-2px; animation-delay:-.2s; }
-.effort-particle:nth-child(2) { --px:76%; --py:67%; --drift-x:2px; animation-delay:-1.05s; }
-.effort-particle:nth-child(3) { --px:46%; --py:78%; --drift-x:-1px; animation-delay:-1.7s; }
-.effort-particle:nth-child(4) { --px:88%; --py:43%; --drift-x:-2px; animation-delay:-.65s; }
-.effort-particle:nth-child(5) { --px:27%; --py:48%; --drift-x:2px; animation-delay:-1.35s; }
-.effort-particle:nth-child(6) { --px:61%; --py:53%; --drift-x:1px; animation-delay:-.4s; }
-.effort-particle:nth-child(7) { --px:7%; --py:39%; --drift-x:2px; animation-delay:-1.55s; }
-.effort-particle:nth-child(8) { --px:94%; --py:78%; --drift-x:-1px; animation-delay:-.9s; }
-.reasoning-options button:nth-child(2).selected::after { inset:-5px; }
-.reasoning-options button:nth-child(3).selected::after { inset:-8px; }
-.reasoning-options button:nth-child(4).selected::after, .reasoning-options button:nth-child(5).selected::after { inset:-11px; }
+.quick-scroll::-webkit-scrollbar-track { margin-block: 14px; }
+.reasoning-head { margin-top: 2px; margin-bottom: 4px; }
+.quick-effort { margin-bottom: 10px; }
 .life-stats-card { position:absolute; z-index:4; left:12px; right:12px; bottom:calc(100% + 10px); overflow:hidden; padding:11px 12px 12px; border:1px solid color-mix(in srgb,var(--blue) 35%,var(--border)); border-radius:13px; background:color-mix(in srgb,var(--bg) 94%,var(--blue-soft)); box-shadow:0 8px 28px color-mix(in srgb,var(--blue) 20%,transparent); animation:life-card-in .2s ease both; }
 .life-stats-card header { display:flex; align-items:center; justify-content:space-between; color:var(--text); font-size:12px; font-weight:650; }
 .life-stats-card header button { display:grid; place-items:center; width:24px; height:24px; border-radius:50%; background:var(--fill); color:var(--text-2); }
@@ -902,9 +1178,8 @@ watch(attachments, () => {
 .wave-baseline { fill:none; stroke:var(--border-strong); stroke-width:1.4; vector-effect:non-scaling-stroke; opacity:.9; }
 .life-stats-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:7px 12px; }.life-stats-grid span { display:flex; justify-content:space-between; gap:8px; color:var(--text-3); font-size:11px; }.life-stats-grid strong { color:var(--text-2); font-weight:600; }
 @keyframes life-card-in { from { opacity:0; transform:translateY(5px) scale(.98); } to { opacity:1; transform:none; } }
-@keyframes reasoning-ripple { 0%,100% { transform:scale(.92); opacity:.35; } 50% { transform:scale(1.12); opacity:.9; } }
 @keyframes life-wave-breathe { 0% { transform:translateX(-1.5px) scaleY(.9); opacity:.72; } 50% { transform:translateX(0) scaleY(1.04); opacity:1; } 100% { transform:translateX(1.5px) scaleY(.94); opacity:.8; } }
-@media (prefers-reduced-motion: reduce) { .wave { animation-duration:8s; } .effort-particle { animation:none; opacity:.24; } }
+@media (prefers-reduced-motion: reduce) { .wave { animation-duration:8s; } }
   .local-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin-bottom: 8px; }
   .local-actions .qchip { justify-content: flex-start; }
 .qhead { margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--text-3); }

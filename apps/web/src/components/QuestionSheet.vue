@@ -100,6 +100,7 @@ function submit() {
 <style scoped>
 .scrim { position: fixed; inset: 0; z-index: 70; display: flex; align-items: flex-end; background: rgba(17, 22, 31, .36); }
 .sheet { width: 100%; max-height: 88vh; overflow-y: auto; padding: 6px 16px calc(var(--safe-bottom) + 16px); border-radius: 20px 20px 0 0; background: var(--bg); box-shadow: var(--shadow-sheet); }
+.sheet::-webkit-scrollbar-track { margin: 18px 0 8px; }
 .grip { width: 38px; height: 4px; margin: 4px auto 14px; border-radius: 2px; background: var(--border-strong); }
 .progress { display: flex; justify-content: space-between; gap: 12px; font-size: 12px; font-weight: 650; color: var(--blue); }
 .question { margin: 8px 0 0; font-size: 15.5px; font-weight: 600; line-height: 1.55; color: var(--text); word-break: break-word; }

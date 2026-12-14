@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.accessibilityservice.GestureDescription;
 import android.graphics.Path;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.accessibility.AccessibilityEvent;
@@ -219,6 +220,12 @@ public final class CoomiAccessibilityService extends AccessibilityService {
                     output = describeScreen();
                     ok = !output.contains("无法读取当前窗口");
                     break;
+                case "screenshot": {
+                    String shotPath = captureScreenshot();
+                    ok = shotPath != null;
+                    output = ok ? shotPath : "截图失败：需要 Android 11+ 且已开启无障碍服务（并允许截屏）";
+                    break;
+                }
                 case "input_text":
                     ok = true;
                     output = currentInputText();
@@ -652,5 +659,94 @@ public final class CoomiAccessibilityService extends AccessibilityService {
     /** 该包名最近是否在前台出现过（判断「刚才确实在聊天页」）。 */
     public boolean recentlyForeground(String packageName) {
         return packageName != null && recentPackages.contains(packageName);
+    }
+
+    /**
+     * 无障碍 API 截图（Android 11 / API 30+），将 PNG 写入私有目录 filesDir/control-shots。
+     * API 30+ 回调独立封装于 Api30Screenshot，避免 API 24/25 ART 校验期加载缺失类。
+     */
+    private String captureScreenshot() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null;
+        return Api30Screenshot.capture(this);
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private static final class Api30Screenshot {
+        static String capture(AccessibilityService service) {
+            final Object lock = new Object();
+            final String[] result = {null};
+            final boolean[] done = {false};
+            try {
+                service.takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    service.getMainExecutor(),
+                    new AccessibilityService.TakeScreenshotCallback() {
+                        @Override
+                        public void onSuccess(AccessibilityService.ScreenshotResult screenshot) {
+                            android.hardware.HardwareBuffer buffer = null;
+                            android.graphics.Bitmap hardwareBitmap = null;
+                            android.graphics.Bitmap copy = null;
+                            try {
+                                buffer = screenshot.getHardwareBuffer();
+                                hardwareBitmap = android.graphics.Bitmap.wrapHardwareBuffer(
+                                    buffer, screenshot.getColorSpace());
+                                if (hardwareBitmap == null) return;
+                                // Hardware bitmap cannot be compressed directly on some OEMs; copy to ARGB_8888.
+                                copy = hardwareBitmap.copy(android.graphics.Bitmap.Config.ARGB_8888, false);
+                                android.graphics.Bitmap toWrite = copy != null ? copy : hardwareBitmap;
+                                File dir = new File(service.getFilesDir(), "control-shots");
+                                if (!dir.isDirectory() && !dir.mkdirs()) return;
+                                pruneOldShots(dir, 10);
+                                File target = new File(dir, "shot-" + System.currentTimeMillis() + ".png");
+                                try (FileOutputStream out = new FileOutputStream(target)) {
+                                    toWrite.compress(android.graphics.Bitmap.CompressFormat.PNG, 92, out);
+                                    out.getFD().sync();
+                                }
+                                result[0] = target.getAbsolutePath();
+                            } catch (Throwable ignored) {
+                                result[0] = null;
+                            } finally {
+                                if (copy != null && !copy.isRecycled()) copy.recycle();
+                                if (hardwareBitmap != null && !hardwareBitmap.isRecycled()) hardwareBitmap.recycle();
+                                if (buffer != null) {
+                                    try { buffer.close(); } catch (Throwable ignored) {}
+                                }
+                                synchronized (lock) {
+                                    done[0] = true;
+                                    lock.notifyAll();
+                                }
+                            }
+                        }
+
+                        @Override
+                        public void onFailure(int errorCode) {
+                            synchronized (lock) {
+                                done[0] = true;
+                                lock.notifyAll();
+                            }
+                        }
+                    });
+                synchronized (lock) {
+                    long deadline = System.currentTimeMillis() + 8_000L;
+                    while (!done[0]) {
+                        long left = deadline - System.currentTimeMillis();
+                        if (left <= 0L) break;
+                        lock.wait(left);
+                    }
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+            return result[0];
+        }
+
+        private static void pruneOldShots(File dir, int keep) {
+            File[] files = dir.listFiles((d, name) -> name.endsWith(".png"));
+            if (files == null || files.length <= keep) return;
+            java.util.Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+            for (int i = 0; i < files.length - keep; i++) {
+                files[i].delete();
+            }
+        }
     }
 }

@@ -364,6 +364,21 @@ function isTextFile(name: string): boolean { return /\.(txt|md|json|log|sh|py|rs
 function isImage(name: string): boolean { return /\.(png|jpe?g|gif|webp|svg)$/i.test(name) }
 function openExternal(entry = previewEntry.value) { if (entry) window.CoomiAndroid?.openFile?.(fullPath(entry)) }
 
+function exportEntry(entry = previewEntry.value) {
+  if (!entry || entry.is_dir) return
+  if (window.CoomiAndroid?.exportFile) {
+    window.CoomiAndroid.exportFile(fullPath(entry), entry.name)
+    notice.value = `正在导出「${entry.name}」…`
+  } else {
+    // 浏览器环境兜底：直接触发下载
+    const a = document.createElement('a')
+    a.href = '/api/fs/raw?path=' + encodeURIComponent(fullPath(entry)) + '&token=' + encodeURIComponent(engineToken())
+    a.download = entry.name
+    a.click()
+    notice.value = `已开始下载「${entry.name}」`
+  }
+}
+
 function setAsSessionDir() {
   void session.setSessionCwd(path.value)
   notice.value = '已设为当前会话目录'
@@ -435,6 +450,7 @@ onBeforeUnmount(clearPressTimer)
           </div>
           <div v-if="expandedName === entry.name && !selectionActive" class="inline-actions">
             <button v-if="!entry.is_dir" @click="openPreview(entry)"><CoomiIcon name="eye" :size="15" /><span>预览</span></button>
+            <button v-if="!entry.is_dir" @click="exportEntry(entry)"><CoomiIcon name="download" :size="15" /><span>导出</span></button>
             <button v-if="!entry.is_dir" @click="openExternal(entry)"><CoomiIcon name="external" :size="15" /><span>打开</span></button>
             <button @click="startRename(entry)"><CoomiIcon name="pencil" :size="15" /><span>重命名</span></button>
             <button @click="placeOnClipboard([entry], 'move')"><CoomiIcon name="scissors" :size="15" /><span>剪切</span></button>
@@ -486,6 +502,7 @@ onBeforeUnmount(clearPressTimer)
         <div class="sheet preview-sheet">
           <div class="preview-head">
             <span class="preview-name">{{ previewEntry.name }}</span>
+            <button class="icon-btn" title="导出文件" @click="exportEntry()"><CoomiIcon name="download" :size="15" /></button>
             <button class="icon-btn" title="外部打开" @click="openExternal()"><CoomiIcon name="external" :size="15" /></button>
             <button class="icon-btn" title="关闭" @click="previewOpen = false"><CoomiIcon name="close" :size="15" /></button>
           </div>

@@ -1,209 +1,332 @@
 package app.coomi;
 
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Application;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.widget.Toast;
 
+import com.termux.BuildConfig;
+import com.termux.R;
 import com.termux.shared.termux.TermuxConstants;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Pattern;
 
 /**
- * 统一反馈管理入口：所有反馈（崩溃/启动失败/运行时错误/工具失败/性能/手动）
- * 都经由这里脱敏、补齐环境上下文、经 Outbox 队列上传。
- *
- * 数据 schema 见 docs/feedback-server-upgrade.md（coomi-feedback/2）：
- * 旧字段全部保留，新增字段均为增量，服务端新旧结构都能接收。
- *
- * Outbox：files/feedback/outbox/&lt;feedback_id&gt;/（payload.json + 附件）。
- * 发送成功移入 sent/（保留最近 20 条供用户查看），失败留在 outbox 等待下次 flush。
+ * 显式授权报错上报管理：
+ * - 无静默上报、无后台 Outbox 队列、无对话内容收集；
+ * - 仅在真实发生错误（引擎启动失败、引擎反复异常、应用崩溃恢复、运行时异常）时，
+ *   于当前任意前台界面弹出询问窗口，由用户明确确认后才单次发送脱敏错误报告；
+ * - 用户取消或关闭窗口后立即丢弃，不落盘、不重试。
  */
 public final class FeedbackManager {
 
-    private static final String TAG = "FeedbackManager";
-    private static final String PREFS_NAME = "coomi_feedback";
-    private static final String KEY_MASTER_ENABLED = "master_enabled";
-    private static final String KEY_INCLUDE_CONVERSATION = "include_conversation";
-    private static final int MAX_SENT_RECORDS = 20;
-    private static final int ENGINE_LOG_TAIL_BYTES = 64 * 1024;
+    private static final String LEGACY_PREFS_NAME = "coomi_feedback";
+    private static final String PENDING_CRASH_FILE = "pending_crash.json";
+    private static final int ENGINE_LOG_TAIL_BYTES = 48 * 1024;
+    private static final int MAX_CRASH_STACK_CHARS = 16 * 1024;
+    private static final long PROMPT_COOLDOWN_MS = 60_000L;
 
-    /** 防止多处同时 flush 造成同一记录重复上传。 */
-    private static final AtomicBoolean sFlushing = new AtomicBoolean(false);
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+    private static final Object sPromptLock = new Object();
+    private static final AtomicBoolean sLifecycleInstalled = new AtomicBoolean(false);
+    private static final AtomicBoolean sPendingCrashChecked = new AtomicBoolean(false);
+
+    private static WeakReference<Activity> sCurrentActivity = new WeakReference<>(null);
+    private static boolean sDialogShowing = false;
+    private static String sLastPromptSignature = "";
+    private static long sLastPromptAtMs = 0L;
+    private static PendingPrompt sDeferredPrompt = null;
+
+    private static final class PendingPrompt {
+        final String channel;
+        final String title;
+        final String detail;
+        final boolean bypassCooldown;
+
+        PendingPrompt(String channel, String title, String detail, boolean bypassCooldown) {
+            this.channel = channel;
+            this.title = title;
+            this.detail = detail;
+            this.bypassCooldown = bypassCooldown;
+        }
+    }
 
     private FeedbackManager() {}
 
-    // ── 设置 ──
-
-    private static SharedPreferences prefs(Context context) {
-        return context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-    }
-
-    /** 反馈总开关（默认开）。关闭后：崩溃只写本地不外发，自动检测通道静默，手动反馈不可用。 */
-    public static boolean isMasterEnabled(Context context) {
-        return prefs(context).getBoolean(KEY_MASTER_ENABLED, true);
-    }
-
-    public static void setMasterEnabled(Context context, boolean enabled) {
-        prefs(context).edit().putBoolean(KEY_MASTER_ENABLED, enabled).apply();
-    }
-
-    /** 反馈是否附带最近对话内容（默认开）。关闭后 feedback 上下文不含对话摘要。 */
-    public static boolean isIncludeConversationEnabled(Context context) {
-        return prefs(context).getBoolean(KEY_INCLUDE_CONVERSATION, true);
-    }
-
-    public static void setIncludeConversationEnabled(Context context, boolean enabled) {
-        prefs(context).edit().putBoolean(KEY_INCLUDE_CONVERSATION, enabled).apply();
-    }
-
-    // ── 统一提交 ──
-
     /**
-     * 提交一条反馈：脱敏终检 → 补齐环境上下文 → 立即上传；失败自动入 Outbox。
-     * 返回结果 JSON：{ok, status: "sent"|"queued", error?}。
-     * 网络类失败一律返回 ok=true + status=queued（记录已在队列，启动时会补传），
-     * 只有总开关关闭才返回 ok=false。
+     * 注册全局 Activity 生命周期监听：
+     * 1. 追踪任意当前前台 Activity，使报错询问弹窗可出现在启动页、引导页、对话页、设置页等任意界面；
+     * 2. 若存在上次未捕获崩溃留下的待询问文件，首次回到前台时立即删除文件并向用户弹窗确认。
      */
-    public static String submit(Context context, JSONObject payload) {
-        return submit(context, payload, Collections.emptyList());
-    }
+    public static void registerLifecycle(Application application) {
+        if (application == null || !sLifecycleInstalled.compareAndSet(false, true)) return;
+        final Context appContext = application.getApplicationContext();
+        application.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {}
+            @Override public void onActivityStarted(Activity activity) {}
 
-    public static String submit(Context context, JSONObject payload, List<CoomiFeedbackClient.Attachment> attachments) {
-        JSONObject result = new JSONObject();
-        try {
-            if (!isMasterEnabled(context)) {
-                result.put("ok", false);
-                result.put("error", "feedback_disabled");
-                return result.toString();
+            @Override
+            public void onActivityResumed(Activity activity) {
+                synchronized (sPromptLock) {
+                    sCurrentActivity = new WeakReference<>(activity);
+                }
+                deliverDeferredOrPendingCrash(appContext, activity);
             }
-            enrich(context, payload);
-            maskPayload(payload);
-            // 「反馈附带最近对话」开关关闭：上传前剥掉对话摘要（工具轨迹保留）。
-            if (!isIncludeConversationEnabled(context)) {
-                JSONObject feedbackContext = payload.optJSONObject("context");
-                if (feedbackContext != null) feedbackContext.remove("conversation_excerpt");
-            }
-            String id = payload.optString("feedback_id", UUID.randomUUID().toString());
-            File record = writeRecord(outboxDir(context), id, payload, attachments);
-            if (record == null) {
-                result.put("ok", false);
-                result.put("error", "write_failed");
-                return result.toString();
-            }
-            // 立即尝试上传一次；失败留在 outbox，等启动/引擎就绪时补传。
-            boolean sent = uploadRecord(context, record, false);
-            if (sent) moveToSent(context, record);
-            result.put("ok", true);
-            result.put("feedback_id", id);
-            result.put("status", sent ? "sent" : "queued");
-            return result.toString();
-        } catch (Exception error) {
-            try {
-                result.put("ok", false);
-                result.put("error", String.valueOf(error.getMessage()));
-            } catch (Exception ignored) {}
-            return result.toString();
-        }
-    }
 
-    /**
-     * 崩溃专用：同步落盘（进程随时会死），再尽力即时上传。
-     * 不检查总开关以外的任何条件；总开关关闭时只写本地不外发。
-     */
-    public static void recordCrash(Context context, String threadName, String stack) {
-        try {
-            JSONObject payload = basePayload("crash");
-            JSONObject error = new JSONObject();
-            error.put("title", "Uncaught exception in " + threadName);
-            error.put("message", firstLine(stack));
-            error.put("stack", stack);
-            payload.put("error", error);
-            enrich(context, payload);
-            maskPayload(payload);
-            String id = payload.optString("feedback_id");
-            File record = writeRecord(outboxDir(context), id, payload, Collections.emptyList());
-            if (record == null) return;
-            if (!isMasterEnabled(context)) return;
-            uploadRecord(context, record, true);
-        } catch (Throwable ignored) {
-            // 崩溃路径里不允许再抛
-        }
-    }
-
-    /**
-     * native 侧直接入队的运行时异常（引擎启动失败/监控重启/运行时安装失败等）。
-     * 这些场景用户可能正可交互：入队后由「问题反馈与诊断」页的待反馈记录提示授权，
-     * 弹窗场景（前端 reportError）走 {@link #submit} 立即上传。
-     */
-    public static String enqueueNativeError(Context context, String channel, String title,
-                                            String message, String detail) {
-        try {
-            if (!isMasterEnabled(context)) return "{\"ok\":false,\"error\":\"feedback_disabled\"}";
-            // 去重：同类错误（channel + message 相同）已存在 pending 记录时不重复入队，
-            // 防止监控反复重启失败期间刷出几十条记录。
-            File[] existing = outboxDir(context).listFiles();
-            if (existing != null) {
-                for (File record : existing) {
-                    try {
-                        JSONObject old = new JSONObject(new String(
-                            readFile(new File(record, "payload.json")), StandardCharsets.UTF_8));
-                        if (channel.equals(old.optString("channel"))
-                            && message != null && message.equals(
-                                old.optJSONObject("error") == null ? "" : old.optJSONObject("error").optString("message"))) {
-                            return "{\"ok\":true,\"status\":\"dedup\"}";
-                        }
-                    } catch (Exception ignored) {
+            @Override
+            public void onActivityPaused(Activity activity) {
+                synchronized (sPromptLock) {
+                    if (sCurrentActivity.get() == activity) {
+                        sCurrentActivity = new WeakReference<>(null);
                     }
                 }
             }
-            JSONObject payload = basePayload(channel);
-            JSONObject error = new JSONObject();
-            error.put("title", title);
-            error.put("message", message == null ? "" : message);
-            error.put("detail", detail == null ? "" : detail);
-            payload.put("error", error);
-            enrich(context, payload);
-            maskPayload(payload);
-            writeRecord(outboxDir(context), payload.optString("feedback_id"), payload, Collections.emptyList());
-            JSONObject result = new JSONObject();
-            result.put("ok", true);
-            result.put("feedback_id", payload.optString("feedback_id"));
-            result.put("status", "queued");
-            return result.toString();
-        } catch (Exception error) {
-            return "{\"ok\":false,\"error\":\"enqueue_failed\"}";
+
+            @Override public void onActivityStopped(Activity activity) {}
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+            @Override public void onActivityDestroyed(Activity activity) {}
+        });
+    }
+
+    /** 清理旧版本遗留的 outbox / sent 队列与旧反馈开关偏好。 */
+    public static void cleanupLegacyData(Context context) {
+        try {
+            Context appContext = context.getApplicationContext();
+            File root = new File(appContext.getFilesDir(), "feedback");
+            deleteRecursive(new File(root, "outbox"));
+            deleteRecursive(new File(root, "sent"));
+            appContext.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().clear().apply();
+        } catch (Throwable ignored) {
         }
     }
 
-    /** 补齐统一上下文：设备诊断、引擎日志尾、环境快照。已存在的字段不覆盖。 */
+    /**
+     * 崩溃路径专用：仅在本地写入单条待确认崩溃摘要，崩溃期间绝不发起网络请求。
+     * 下次任意前台界面恢复时读取并立即删除该文件，由用户决定是否上报。
+     */
+    public static void savePendingCrash(Context context, String threadName, String stack) {
+        try {
+            File file = pendingCrashFile(context);
+            File parent = file.getParentFile();
+            if (parent != null && !parent.isDirectory()) parent.mkdirs();
+            String safeStack = stack == null ? "" : maskText(stack);
+            if (safeStack.length() > MAX_CRASH_STACK_CHARS) {
+                safeStack = safeStack.substring(0, MAX_CRASH_STACK_CHARS);
+            }
+            JSONObject crash = new JSONObject();
+            crash.put("title", "上次运行发生意外崩溃"
+                + (threadName == null || threadName.isEmpty() ? "" : "（" + threadName + "）"));
+            crash.put("message", maskText(firstLine(safeStack)));
+            crash.put("detail", safeStack);
+            writeFile(file, crash.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+            // 崩溃路径内不允许再次抛出
+        }
+    }
+
+    /**
+     * 向用户弹出显式授权的错误上报询问窗口。
+     *
+     * @param context         任意 Context（若为存活 Activity 则优先在其上展示，否则取当前前台 Activity）
+     * @param channel         错误类别（startup_failure / crash / runtime_error / engine_restart）
+     * @param title           面向用户的简短错误标题
+     * @param detail          错误详情/堆栈（仅用于脱敏后随报告上传，若用户同意）
+     * @param deferIfNoUi     当前无前台 Activity 时，是否暂存于内存并在下一次界面恢复时弹出
+     * @param bypassCooldown  是否跳过同类错误 60s 冷却（用于用户主动点击“上报错误”按钮）
+     */
+    public static void promptErrorReport(Context context, String channel, String title,
+                                         String detail, boolean deferIfNoUi,
+                                         boolean bypassCooldown) {
+        if (context == null) return;
+        final Context appContext = context.getApplicationContext();
+        final String safeChannel = (channel == null || channel.trim().isEmpty()) ? "runtime_error" : channel.trim();
+        final String safeTitle = (title == null || title.trim().isEmpty()) ? "运行过程中出现异常" : maskText(title.trim());
+        final String safeDetail = detail == null ? "" : maskText(detail.trim());
+        final WeakReference<Activity> explicitActivityRef = (context instanceof Activity)
+            ? new WeakReference<>((Activity) context) : null;
+
+        sMainHandler.post(() -> showPromptOnMain(
+            appContext, explicitActivityRef, safeChannel, safeTitle, safeDetail, deferIfNoUi, bypassCooldown));
+    }
+
+    private static void showPromptOnMain(Context appContext, WeakReference<Activity> explicitActivityRef,
+                                         String channel, String title, String detail,
+                                         boolean deferIfNoUi, boolean bypassCooldown) {
+        Activity target = explicitActivityRef != null ? explicitActivityRef.get() : null;
+        if (!isActivityUsable(target)) {
+            synchronized (sPromptLock) {
+                target = sCurrentActivity.get();
+            }
+        }
+        if (!isActivityUsable(target)) {
+            if (deferIfNoUi) {
+                synchronized (sPromptLock) {
+                    sDeferredPrompt = new PendingPrompt(channel, title, detail, bypassCooldown);
+                }
+            }
+            return;
+        }
+
+        final String signature = channel + "|" + title;
+        final long now = System.currentTimeMillis();
+        synchronized (sPromptLock) {
+            if (sDialogShowing) return;
+            if (!bypassCooldown
+                && signature.equals(sLastPromptSignature)
+                && (now - sLastPromptAtMs) < PROMPT_COOLDOWN_MS) {
+                return;
+            }
+            sDialogShowing = true;
+            sLastPromptSignature = signature;
+            sLastPromptAtMs = now;
+        }
+
+        final Activity host = target;
+        final String dialogTitle = "crash".equals(channel) ? "上次运行发生异常退出" : "检测到运行错误";
+        final String summaryLine = concisePreview(detail);
+        final StringBuilder message = new StringBuilder(title);
+        if (!summaryLine.isEmpty() && !title.contains(summaryLine)) {
+            message.append("\n").append(summaryLine);
+        }
+        message.append("\n\n是否愿意将本次错误信息上报以帮助排查修复？\n")
+            .append("仅包含错误日志、设备型号与版本号，不含任何对话内容。");
+
+        try {
+            AlertDialog dialog = new AlertDialog.Builder(host)
+                .setTitle(dialogTitle)
+                .setMessage(message.toString())
+                .setPositiveButton("愿意上报", (d, which) ->
+                    sendSingleReport(appContext, channel, title, detail))
+                .setNegativeButton("暂不上报", null)
+                .create();
+            dialog.setOnDismissListener(d -> {
+                synchronized (sPromptLock) {
+                    sDialogShowing = false;
+                }
+            });
+            dialog.show();
+        } catch (Throwable ignored) {
+            synchronized (sPromptLock) {
+                sDialogShowing = false;
+            }
+        }
+    }
+
+    private static void deliverDeferredOrPendingCrash(Context appContext, Activity resumedActivity) {
+        PendingPrompt deferred;
+        synchronized (sPromptLock) {
+            deferred = sDeferredPrompt;
+            sDeferredPrompt = null;
+        }
+        if (deferred != null) {
+            sMainHandler.post(() -> showPromptOnMain(
+                appContext, new WeakReference<>(resumedActivity),
+                deferred.channel, deferred.title, deferred.detail, false, deferred.bypassCooldown));
+            return;
+        }
+
+        if (!sPendingCrashChecked.compareAndSet(false, true)) return;
+        final File crashFile = pendingCrashFile(appContext);
+        if (!crashFile.isFile()) return;
+        new Thread(() -> {
+            JSONObject crash = null;
+            try {
+                byte[] bytes = readFile(crashFile);
+                crash = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+            } catch (Throwable ignored) {
+            } finally {
+                // 无论后续用户是否同意上报，立即删除本地待询问文件，绝不重复打扰
+                crashFile.delete();
+            }
+            if (crash == null) return;
+            String title = crash.optString("title", "上次运行发生意外崩溃");
+            String msg = crash.optString("message", "");
+            String detail = crash.optString("detail", msg);
+            if (!msg.isEmpty() && !title.contains(msg)) {
+                title = title + "\n" + msg;
+            }
+            promptErrorReport(appContext, "crash", title, detail, true, true);
+        }, "coomi-crash-prompt").start();
+    }
+
+    /** 仅在用户点击「愿意上报」后调用一次；失败直接提示，绝不入队重试。 */
+    private static void sendSingleReport(Context appContext, String channel, String title, String detail) {
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                JSONObject payload = basePayload(channel);
+                JSONObject error = new JSONObject();
+                error.put("title", title);
+                error.put("message", firstLine(detail.isEmpty() ? title : detail));
+                error.put("detail", detail);
+                payload.put("error", error);
+                enrich(appContext, payload);
+                // 严格剥离任何对话内容字段
+                JSONObject ctx = payload.optJSONObject("context");
+                if (ctx != null) ctx.remove("conversation_excerpt");
+                maskPayload(payload);
+                String result = CoomiFeedbackClient.post(payload.toString());
+                ok = new JSONObject(result).optBoolean("ok", false);
+            } catch (Throwable ignored) {
+            }
+            final boolean sent = ok;
+            sMainHandler.post(() -> Toast.makeText(
+                appContext,
+                sent ? R.string.coomi_feedback_sent : R.string.coomi_feedback_failed,
+                Toast.LENGTH_SHORT
+            ).show());
+        }, "coomi-error-report").start();
+    }
+
+    private static boolean isActivityUsable(Activity activity) {
+        return activity != null && !activity.isFinishing() && !activity.isDestroyed();
+    }
+
+    private static String concisePreview(String detail) {
+        if (detail == null || detail.isEmpty()) return "";
+        String line = firstLine(detail).trim();
+        if (line.length() > 140) return line.substring(0, 140) + "…";
+        return line;
+    }
+
+    /** 补齐必要技术诊断上下文（版本号、设备型号、引擎日志尾部），不含对话内容。 */
     private static void enrich(Context context, JSONObject payload) {
         try {
             if (!payload.has("app")) {
                 JSONObject app = new JSONObject();
-                app.put("version_name", com.termux.BuildConfig.VERSION_NAME);
-                app.put("version_code", com.termux.BuildConfig.VERSION_CODE);
+                app.put("version_name", BuildConfig.VERSION_NAME);
+                app.put("version_code", BuildConfig.VERSION_CODE);
                 app.put("package_name", context.getPackageName());
                 payload.put("app", app);
             }
             if (!payload.has("device")) payload.put("device", CoomiFeedbackClient.diagnostics(context));
             if (!payload.has("environment")) payload.put("environment", collectEnvironment(context));
             JSONObject ctx = payload.optJSONObject("context");
-            if (ctx == null) { ctx = new JSONObject(); payload.put("context", ctx); }
+            if (ctx == null) {
+                ctx = new JSONObject();
+                payload.put("context", ctx);
+            }
+            ctx.remove("conversation_excerpt");
             if (!ctx.has("engine_log_tail")) {
                 ctx.put("engine_log_tail", maskText(engineLogTail()));
             }
@@ -227,7 +350,8 @@ public final class FeedbackManager {
             environment.put("runtime_v2_rootfs_ready", runtimeRootfs.isFile());
             File bootstrap = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/bin/bash");
             environment.put("bootstrap_ready", bootstrap.isFile() && bootstrap.canExecute());
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
         return environment;
     }
 
@@ -241,8 +365,6 @@ public final class FeedbackManager {
                 String text = count > 0 ? new String(buffer, 0, count, StandardCharsets.UTF_8) : "";
                 int newline = text.indexOf('\n');
                 String version = (newline >= 0 ? text.substring(0, newline) : text).trim();
-                // 引导脚本曾把 bash 的 stderr 写进标记文件（如 rootfs 里 Termux 遗留
-                // profile 路径的 Permission denied），非法内容只会污染诊断，按缺失处理。
                 if (!version.matches("coomi [0-9A-Za-z.\\-]{1,40}")) return "";
                 return version;
             }
@@ -251,7 +373,7 @@ public final class FeedbackManager {
         }
     }
 
-    /** 引擎日志尾部（coomi.log 末尾 ~64KB），用于还原启动失败/运行异常现场。 */
+    /** 引擎日志尾部（coomi.log 末尾 ~48KB），用于还原启动失败/运行异常现场。 */
     public static String engineLogTail() {
         File log = new File(CoomiConstants.ENGINE_LOG_PATH);
         if (!log.isFile()) return "";
@@ -265,7 +387,7 @@ public final class FeedbackManager {
                     if (more <= 0) break;
                     skipped += more;
                 }
-                java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream();
+                ByteArrayOutputStream output = new ByteArrayOutputStream();
                 byte[] buffer = new byte[8192];
                 int count;
                 while ((count = input.read(buffer)) >= 0) output.write(buffer, 0, count);
@@ -276,7 +398,7 @@ public final class FeedbackManager {
         }
     }
 
-    // ── 脱敏终检（最后一道防线：只打码密码/密钥/个人联系方式，其余保留原文） ──
+    // ── 脱敏终检（打码密码/密钥/个人联系方式） ──
 
     private static final Pattern PATTERN_API_KEY = Pattern.compile("\\b(sk|rk|pk)-[A-Za-z0-9_-]{8,}");
     private static final Pattern PATTERN_BEARER = Pattern.compile("(?i)bearer\\s+[A-Za-z0-9._~+/=-]{8,}");
@@ -285,7 +407,6 @@ public final class FeedbackManager {
     private static final Pattern PATTERN_EMAIL = Pattern.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
     private static final Pattern PATTERN_PHONE_CN = Pattern.compile("(?<!\\d)1[3-9]\\d{9}(?!\\d)");
 
-    /** 文本打码：密钥形态、键值对形态的密码、邮箱、手机号。 */
     public static String maskText(String text) {
         if (text == null || text.isEmpty()) return text;
         String masked = PATTERN_BEARER.matcher(text).replaceAll("Bearer ***");
@@ -296,7 +417,6 @@ public final class FeedbackManager {
         return masked;
     }
 
-    /** JSON 深度打码：敏感字段名整值替换，字符串值走 maskText。 */
     public static void maskPayload(JSONObject payload) {
         try {
             maskValue(payload, null);
@@ -355,42 +475,9 @@ public final class FeedbackManager {
             || lower.contains("credential") || lower.equals("contact") || lower.equals("key");
     }
 
-    // ── Outbox ──
-
-    private static File feedbackRoot(Context context) {
+    private static File pendingCrashFile(Context context) {
         File root = new File(context.getApplicationContext().getFilesDir(), "feedback");
-        if (!root.isDirectory()) root.mkdirs();
-        return root;
-    }
-
-    private static File outboxDir(Context context) {
-        File dir = new File(feedbackRoot(context), "outbox");
-        if (!dir.isDirectory()) dir.mkdirs();
-        return dir;
-    }
-
-    private static File sentDir(Context context) {
-        File dir = new File(feedbackRoot(context), "sent");
-        if (!dir.isDirectory()) dir.mkdirs();
-        return dir;
-    }
-
-    /** 写入一条记录目录（payload.json + 附件文件），返回目录；失败返回 null。 */
-    private static File writeRecord(File parent, String id, JSONObject payload,
-                                    List<CoomiFeedbackClient.Attachment> attachments) {
-        try {
-            File record = new File(parent, id);
-            if (!record.isDirectory() && !record.mkdirs()) return null;
-            writeFile(new File(record, "payload.json"), payload.toString().getBytes(StandardCharsets.UTF_8));
-            if (attachments != null) {
-                for (CoomiFeedbackClient.Attachment attachment : attachments) {
-                    writeFile(new File(record, attachment.name), attachment.data);
-                }
-            }
-            return record;
-        } catch (Exception ignored) {
-            return null;
-        }
+        return new File(root, PENDING_CRASH_FILE);
     }
 
     private static void writeFile(File target, byte[] bytes) throws Exception {
@@ -402,164 +489,11 @@ public final class FeedbackManager {
 
     private static byte[] readFile(File file) throws Exception {
         try (InputStream input = new FileInputStream(file);
-             java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+             ByteArrayOutputStream output = new ByteArrayOutputStream()) {
             byte[] buffer = new byte[8192];
             int count;
             while ((count = input.read(buffer)) >= 0) output.write(buffer, 0, count);
             return output.toByteArray();
-        }
-    }
-
-    /**
-     * 上传一条记录。crash=true 时用尽力而为模式（进程正在死，能发多少发多少）。
-     * 返回是否发送成功；不删除任何文件。
-     */
-    private static boolean uploadRecord(Context context, File record, boolean crashBestEffort) {
-        try {
-            File payloadFile = new File(record, "payload.json");
-            if (!payloadFile.isFile()) return true; // 空损坏记录视为已处理
-            JSONObject payload = new JSONObject(new String(readFile(payloadFile), StandardCharsets.UTF_8));
-            List<CoomiFeedbackClient.Attachment> attachments = new ArrayList<>();
-            File[] children = record.listFiles();
-            if (children != null) {
-                for (File child : children) {
-                    if (child.getName().equals("payload.json")) continue;
-                    attachments.add(new CoomiFeedbackClient.Attachment(
-                        child.getName(), guessMime(child.getName()), readFile(child)));
-                }
-            }
-            String result = CoomiFeedbackClient.post(payload.toString(), attachments);
-            return new JSONObject(result).optBoolean("ok", false);
-        } catch (Exception ignored) {
-            return false;
-        }
-    }
-
-    private static String guessMime(String name) {
-        String lower = name.toLowerCase();
-        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-        if (lower.endsWith(".png")) return "image/png";
-        if (lower.endsWith(".log") || lower.endsWith(".txt") || lower.endsWith(".json")) return "text/plain";
-        return "application/octet-stream";
-    }
-
-    private static void moveToSent(Context context, File record) {
-        try {
-            File target = new File(sentDir(context), record.getName());
-            File[] children = record.listFiles();
-            if (children != null) {
-                target.mkdirs();
-                for (File child : children) {
-                    byte[] bytes = readFile(child);
-                    writeFile(new File(target, child.getName()), bytes);
-                }
-            }
-            deleteRecursive(record);
-            pruneSent(context);
-        } catch (Exception ignored) {
-        }
-    }
-
-    /** 发送目录只保留最近 {@value MAX_SENT_RECORDS} 条。 */
-    private static void pruneSent(Context context) {
-        try {
-            File[] records = sentDir(context).listFiles();
-            if (records == null) return;
-            List<File> dirs = new ArrayList<>(Arrays.asList(records));
-            Collections.sort(dirs, new Comparator<File>() {
-                @Override public int compare(File a, File b) { return b.getName().compareTo(a.getName()); }
-            });
-            for (int index = MAX_SENT_RECORDS; index < dirs.size(); index++) {
-                deleteRecursive(dirs.get(index));
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    /**
-     * flush Outbox：逐条上传 pending 记录。App 启动 / 引擎启动成功 / 手动重发时调用。
-     * 返回本次成功条数。
-     */
-    public static int flushOutbox(Context context) {
-        if (!sFlushing.compareAndSet(false, true)) return 0;
-        try {
-            if (!isMasterEnabled(context)) return 0;
-            int sent = 0;
-            File[] records = outboxDir(context).listFiles();
-            if (records != null) {
-                for (File record : records) {
-                    if (!record.isDirectory()) continue;
-                    if (uploadRecord(context, record, false)) {
-                        moveToSent(context, record);
-                        sent++;
-                    }
-                }
-            }
-            return sent;
-        } finally {
-            sFlushing.set(false);
-        }
-    }
-
-    public static int pendingCount(Context context) {
-        File[] records = outboxDir(context).listFiles();
-        int count = 0;
-        if (records != null) {
-            for (File record : records) if (record.isDirectory()) count++;
-        }
-        return count;
-    }
-
-    /** 列出记录（outbox=1 或 sent=0），供「问题反馈与诊断」页展示。返回 [{id, channel, title, time, status}]。 */
-    public static JSONArray listRecords(Context context, boolean outbox) {
-        JSONArray list = new JSONArray();
-        try {
-            File[] records = (outbox ? outboxDir(context) : sentDir(context)).listFiles();
-            if (records != null) {
-                List<File> dirs = new ArrayList<>(Arrays.asList(records));
-                Collections.sort(dirs, new Comparator<File>() {
-                    @Override public int compare(File a, File b) { return b.getName().compareTo(a.getName()); }
-                });
-                for (File record : dirs) {
-                    if (!record.isDirectory()) continue;
-                    JSONObject item = new JSONObject();
-                    item.put("id", record.getName());
-                    item.put("status", outbox ? "pending" : "sent");
-                    try {
-                        JSONObject payload = new JSONObject(new String(
-                            readFile(new File(record, "payload.json")), StandardCharsets.UTF_8));
-                        item.put("channel", payload.optString("channel"));
-                        item.put("time", payload.optString("time"));
-                        JSONObject error = payload.optJSONObject("error");
-                        String title = payload.optString("message");
-                        if (error != null) title = error.optString("title", title);
-                        item.put("title", title);
-                    } catch (Exception ignored) {
-                        item.put("channel", "unknown");
-                        item.put("title", "");
-                        item.put("time", "");
-                    }
-                    list.put(item);
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return list;
-    }
-
-    /** 重发 Outbox 全部（手动触发，忽略总开关？不——总开关关闭时仍不可外发）。 */
-    public static int retryAll(Context context) {
-        return flushOutbox(context);
-    }
-
-    /** 清空 pending + sent（用户在设置页主动执行）。 */
-    public static void clearAll(Context context) {
-        try {
-            deleteRecursive(outboxDir(context));
-            deleteRecursive(sentDir(context));
-            outboxDir(context).mkdirs();
-            sentDir(context).mkdirs();
-        } catch (Exception ignored) {
         }
     }
 
@@ -572,9 +506,6 @@ public final class FeedbackManager {
         file.delete();
     }
 
-    // ── Payload 构造 ──
-
-    /** v2 统一 payload 骨架。 */
     public static JSONObject basePayload(String channel) {
         JSONObject payload = new JSONObject();
         try {
@@ -582,7 +513,8 @@ public final class FeedbackManager {
             payload.put("feedback_id", UUID.randomUUID().toString());
             payload.put("time", isoUtcNow());
             payload.put("channel", channel);
-        } catch (Exception ignored) {}
+        } catch (Exception ignored) {
+        }
         return payload;
     }
 

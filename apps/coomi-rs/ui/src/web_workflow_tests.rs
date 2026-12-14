@@ -18,6 +18,7 @@ fn setup() -> (tempfile::TempDir, AppState) {
         task_slots: Arc::new(Semaphore::new(2)),
         vision_degraded: Arc::new(StdMutex::new(HashSet::new())),
         registry_cache: Arc::new(StdMutex::new(None)),
+        mcp_runtime: Arc::new(McpRuntime::default()),
         studio_approvals: Arc::new(StdMutex::new(HashMap::new())),
         studio_runs: Arc::new(StdMutex::new(HashMap::new())),
         studio_events: Arc::new(StdMutex::new(HashMap::new())),

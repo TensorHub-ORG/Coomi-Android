@@ -86,6 +86,7 @@ onBeforeUnmount(close)
 header { display:flex; align-items:center; justify-content:space-between; min-height:42px; }
 h2 { font-size:16px; }
 .option-list { max-height:calc(min(72vh, 600px) - 70px); overflow-y:auto; border:1px solid var(--border); border-radius:8px; background:var(--bg); }
+.option-list::-webkit-scrollbar-track { margin-block: 6px; }
 .option-row { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; min-height:52px; padding:9px 13px; text-align:left; }
 .option-row + .option-row { border-top:1px solid var(--border); }
 .option-row:active { background:var(--fill); }

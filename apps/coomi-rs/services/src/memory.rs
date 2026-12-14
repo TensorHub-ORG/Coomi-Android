@@ -12,7 +12,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 const STALE_AFTER_DAYS: i64 = 7;
-const MAX_PROMPT_CHARS: usize = 32_000;
+/// 持久记忆注入 prompt 的字符上限（只注入索引，不注入正文，需要全文由模型按需 memory_read）。
+const MAX_PROMPT_CHARS: usize = 4_000;
+/// 单条记忆在索引中占用的最大字符数，防止单条超长记忆挤占全部预算。
+const MAX_ENTRY_CHARS: usize = 480;
 const CORE_MEMORY_LIMIT: usize = 10;
 const NEW_MEMORY_PROTECTION_DAYS: i64 = 14;
 
@@ -42,6 +45,9 @@ pub struct Memory {
     pub memory_type: MemoryType,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
+    /// 模型视角的用途批注（什么时候该调用 memory_read 取全文），旧文件缺省为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation: Option<String>,
     #[serde(default)]
     pub hit_count: u64,
     #[serde(default)]
@@ -174,6 +180,18 @@ impl MemoryManager {
         memory_type: MemoryType,
         content: &str,
     ) -> Result<PathBuf> {
+        self.save_with_annotation(scope, name, description, memory_type, content, None)
+    }
+
+    pub fn save_with_annotation(
+        &self,
+        scope: MemoryScope,
+        name: &str,
+        description: &str,
+        memory_type: MemoryType,
+        content: &str,
+        annotation: Option<&str>,
+    ) -> Result<PathBuf> {
         validate_name(name)?;
         let directory = self.directory(scope);
         fs::create_dir_all(directory)?;
@@ -186,6 +204,11 @@ impl MemoryManager {
             memory_type,
             created: existing.as_ref().map_or(now, |memory| memory.created),
             updated: now,
+            annotation: annotation
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| existing.as_ref().and_then(|memory| memory.annotation.clone())),
             hit_count: existing.as_ref().map_or(0, |memory| memory.hit_count),
             last_triggered: existing.as_ref().and_then(|memory| memory.last_triggered),
             content: content.to_owned(),
@@ -213,16 +236,49 @@ impl MemoryManager {
     }
 
     pub fn prompt_context(&self) -> String {
+        // 仅注入摘要与用途批注索引（上限 4k 字符），正文按需由 memory_read 读取。
+        let all = self.list();
+        let total = all.len();
         let mut output = String::new();
-        for memory in self.list().into_iter().filter(|memory| !memory.stale && !(memory.name.starts_with("session-") && memory.description == "会话压缩前的完整工作进度，用于压缩后恢复上下文方向")) {
-            let entry = format!(
-                "### {} [{:?}, {} hits]\n_{}_\n\n{}\n\n",
-                memory.name, memory.lifecycle, memory.hit_count, memory.description, memory.content
+        let mut shown = 0usize;
+        for memory in all.into_iter().filter(|memory| {
+            !memory.stale
+                && matches!(memory.lifecycle, MemoryLifecycle::Core | MemoryLifecycle::Stable)
+                && !(memory.name.starts_with("session-")
+                    && memory.description == "会话压缩前的完整工作进度，用于压缩后恢复上下文方向")
+        }) {
+            let mut entry = format!(
+                "- **{}**（{:?}，{} 次命中）{}",
+                memory.name,
+                memory.lifecycle,
+                memory.hit_count,
+                memory.description.trim(),
             );
-            if output.len().saturating_add(entry.len()) > MAX_PROMPT_CHARS {
+            if let Some(annotation) = memory
+                .annotation
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                entry.push_str("\n  · 批注：");
+                entry.push_str(annotation);
+            }
+            entry.push('\n');
+            if entry.chars().count() > MAX_ENTRY_CHARS {
+                entry = entry.chars().take(MAX_ENTRY_CHARS).collect::<String>();
+                entry.push_str("…\n");
+            }
+            if output.chars().count() + entry.chars().count() > MAX_PROMPT_CHARS {
                 break;
             }
             output.push_str(&entry);
+            shown += 1;
+        }
+        if total > 0 && shown < total {
+            output.push_str(&format!(
+                "\n（共 {} 条持久记忆，上面只列了最常用的 {} 条；需要全文用 memory_read，检索用 memory_search）\n",
+                total, shown
+            ));
         }
         output
     }
@@ -517,6 +573,7 @@ mod tests {
             memory_type: MemoryType::User,
             created,
             updated: created,
+            annotation: None,
             hit_count,
             last_triggered: Some(created),
             content: name.to_owned(),
@@ -620,5 +677,29 @@ mod tests {
     fn plain_negation_does_not_create_a_memory_signal() {
         assert!(!is_memory_signal("今天不是晴天"));
         assert!(is_memory_signal("你不是不能导出，而是应该使用完整路径"));
+    }
+
+    #[test]
+    fn prompt_context_injects_index_and_annotation_without_body() {
+        let home = tempfile::tempdir().expect("home");
+        let project = tempfile::tempdir().expect("project");
+        let manager = MemoryManager::new(home.path(), project.path());
+        let secret_body = "BODY_DETAIL_ONLY_FOR_MEMORY_READ_987654321";
+        manager
+            .save_with_annotation(
+                MemoryScope::Global,
+                "release-rules",
+                "Release build checklist",
+                MemoryType::Project,
+                secret_body,
+                Some("When building APK or checking signing"),
+            )
+            .expect("save memory with annotation");
+        let context = manager.prompt_context();
+        assert!(context.contains("release-rules"));
+        assert!(context.contains("Release build checklist"));
+        assert!(context.contains("When building APK or checking signing"));
+        assert!(!context.contains(secret_body));
+        assert!(context.chars().count() <= MAX_PROMPT_CHARS + 160);
     }
 }

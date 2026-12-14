@@ -178,7 +178,12 @@ public class CoomiBackupActivity extends Activity {
         startActivityForResult(intent, REQ_AUTO_DIRECTORY);
     }
 
+    private boolean isUiAlive() {
+        return !isFinishing() && !isDestroyed();
+    }
+
     private void chooseVirtualFolderForBackup() {
+        if (!isUiAlive()) return;
         final View content = LayoutInflater.from(this).inflate(R.layout.dialog_coomi_backup_folder, null, false);
         final EditText input = content.findViewById(R.id.edit_backup_folder_path);
         input.setText("/home/coomi");
@@ -209,7 +214,7 @@ public class CoomiBackupActivity extends Activity {
                 CoomiTheme.applyCustomColors(this, window.getDecorView());
             }
         });
-        dialog.show();
+        if (isUiAlive()) dialog.show();
     }
 
     private File resolveVirtualFolder(String raw) throws Exception {
@@ -328,11 +333,13 @@ public class CoomiBackupActivity extends Activity {
                     if (out == null) throw new Exception("无法打开保存位置");
                     copyStream(in, out, source.length(), written -> showBackupProgress("正在写入所选位置", written, source.length()));
                     runOnUiThread(() -> {
+                        if (!isUiAlive()) return;
                         finishBackupProgress("备份完成");
                         Toast.makeText(this, R.string.coomi_dash_backup_done, Toast.LENGTH_LONG).show();
                     });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (!isUiAlive()) return;
                         finishBackupProgress("备份失败：" + e.getMessage());
                         Toast.makeText(this, getString(R.string.coomi_dash_backup_failed, e.getMessage()), Toast.LENGTH_LONG).show();
                     });
@@ -358,6 +365,7 @@ public class CoomiBackupActivity extends Activity {
         new Thread(() -> {
             if (!CoomiAutoBackup.OPERATION_LOCK.tryLock()) {
                 runOnUiThread(() -> {
+                    if (!isUiAlive()) return;
                     finishBackupProgress("已有备份或导入任务正在执行");
                     Toast.makeText(this, "已有备份或导入任务正在执行", Toast.LENGTH_SHORT).show();
                 });
@@ -377,6 +385,10 @@ public class CoomiBackupActivity extends Activity {
 
                 String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
                 runOnUiThread(() -> {
+                    if (!isUiAlive()) {
+                        zip.delete();
+                        return;
+                    }
                     mPendingBackup = zip;
                     showBackupProgress("压缩完成，请选择保存位置", zip.length(), zip.length());
                     Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -387,6 +399,7 @@ public class CoomiBackupActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
+                    if (!isUiAlive()) return;
                     finishBackupProgress("备份失败：" + e.getMessage());
                     Toast.makeText(this, getString(R.string.coomi_dash_backup_failed, e.getMessage()), Toast.LENGTH_LONG).show();
                 });
@@ -406,6 +419,10 @@ public class CoomiBackupActivity extends Activity {
                 addTextEntry(zos, "selected-folder/path.txt", guestPath);
                 addFileTree(zos, directory, "selected-folder/data");
                 runOnUiThread(() -> {
+                    if (!isUiAlive()) {
+                        zip.delete();
+                        return;
+                    }
                     mPendingBackup = zip;
                     showBackupProgress("打包完成，请选择保存位置", zip.length(), zip.length());
                     Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
@@ -414,7 +431,11 @@ public class CoomiBackupActivity extends Activity {
                     startActivityForResult(intent, REQ_EXPORT);
                 });
             } catch (Exception e) {
-                runOnUiThread(() -> { finishBackupProgress("指定文件夹备份失败：" + e.getMessage()); Toast.makeText(this, "备份失败：" + e.getMessage(), Toast.LENGTH_LONG).show(); });
+                runOnUiThread(() -> {
+                    if (!isUiAlive()) return;
+                    finishBackupProgress("指定文件夹备份失败：" + e.getMessage());
+                    Toast.makeText(this, "备份失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
             }
         }).start();
     }
@@ -440,6 +461,7 @@ public class CoomiBackupActivity extends Activity {
 
     private void showBackupProgress(String stage, long processed, long total) {
         runOnUiThread(() -> {
+            if (!isUiAlive()) return;
             mBackupProgress.setVisibility(View.VISIBLE);
             mBackupProgress.setIndeterminate(total <= 0);
             if (total > 0) mBackupProgress.setProgress((int) Math.min(100, processed * 100 / total));
@@ -655,6 +677,7 @@ public class CoomiBackupActivity extends Activity {
                     }
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (!isUiAlive()) return;
                         mStatusText.setVisibility(View.GONE);
                         Toast.makeText(this,
                             getString(R.string.coomi_backup_import_failed, e.getMessage()), Toast.LENGTH_LONG).show();
@@ -664,6 +687,7 @@ public class CoomiBackupActivity extends Activity {
 
                 int[] counts = restore(tmp);
                 runOnUiThread(() -> {
+                    if (!isUiAlive()) return;
                     mStatusText.setVisibility(View.GONE);
                     showImportResult(counts);
                 });
@@ -802,6 +826,7 @@ public class CoomiBackupActivity extends Activity {
     }
 
     private void showImportResult(int[] counts) {
+        if (!isUiAlive()) return;
         String result = getString(R.string.coomi_backup_import_result, counts[0], counts[1], counts[2]);
         String msg = result + "\n\n" + getString(R.string.coomi_backup_hint) + "\n"
             + getString(R.string.coomi_backup_restart_hint);
@@ -943,7 +968,7 @@ public class CoomiBackupActivity extends Activity {
             java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
             byte[] chunk = new byte[8192];
             int n;
-            while ((n = in.read(chunk)) >= 0) buffer.write(chunk, 0, n);
+            while ((n = in.read(chunk)) > 0) buffer.write(chunk, 0, n);
             return new String(buffer.toByteArray(), "UTF-8");
         }
     }
@@ -996,7 +1021,7 @@ public class CoomiBackupActivity extends Activity {
     private static void copyStream(InputStream in, OutputStream out) throws Exception {
         byte[] buf = new byte[65536];
         int n;
-        while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
     }
 
     private interface CopyProgress {
@@ -1008,7 +1033,7 @@ public class CoomiBackupActivity extends Activity {
         int n;
         long copied = 0;
         int lastPercent = -1;
-        while ((n = in.read(buf)) >= 0) {
+        while ((n = in.read(buf)) > 0) {
             out.write(buf, 0, n);
             copied += n;
             int percent = total > 0 ? (int) Math.min(100, copied * 100 / total) : 0;

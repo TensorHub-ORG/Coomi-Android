@@ -291,17 +291,20 @@ const close = () => emit('close')
   display: flex; flex-direction: column;
   animation: rise .22s cubic-bezier(.22,.68,.19,1) both;
 }
+.pv-sheet::-webkit-scrollbar-track { margin: 16px 0 8px; }
 @keyframes rise { from { transform: translateY(18px); opacity: .5 } to { transform: none; opacity: 1 } }
 
 .pv-head { display: flex; align-items: center; gap: 8px; color: var(--text); }
 .pv-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14.5px; font-weight: 650; }
 .pv-path { margin: 4px 0 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pv-body { flex: 1; min-height: 0; overflow-y: auto; margin-top: 10px; border-radius: var(--r-sm); }
+.pv-body::-webkit-scrollbar-track { margin-block: 6px; }
 .pv-hint { text-align: center; color: var(--text-3); font-size: 12.5px; padding: 30px 0; }
 .pv-hint.err { color: var(--danger); }
 .pv-img { max-width: 100%; border-radius: var(--r-sm); }
 .pv-frame { width: 100%; height: 240px; border: 1px solid var(--border); border-radius: 9px; background: #fff; }
 .pv-pre { margin: 0; padding: 10px; background: var(--code-bg); border-radius: var(--r-sm); font-family: var(--font-mono); font-size: 11.5px; line-height: 1.55; white-space: pre-wrap; word-break: break-all; color: var(--code-text); max-height: 320px; overflow: auto; }
+.pv-pre::-webkit-scrollbar-track { margin-block: 8px; }
 
 .pv-foot { display: flex; gap: 6px; margin-top: 12px; }
 .pv-foot button {

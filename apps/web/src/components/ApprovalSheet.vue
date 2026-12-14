@@ -130,6 +130,7 @@ const detail = computed(() => {
   color: var(--code-text); white-space: pre-wrap; word-break: break-word;
   overflow: auto;
 }
+.mono::-webkit-scrollbar-track { margin-block: 10px; }
 
 .confirm {
   display: flex; align-items: center; gap: 9px; margin-top: 12px;

@@ -207,7 +207,9 @@ impl ProviderRegistry {
             } else {
                 provider.display
             };
-            let mut model_vision_support = provider
+            // 视觉能力三层判定：显式 vision=true -> 顶层 supports_vision -> 模型名白名单推断。
+            // 猜错不会破坏对话：上游拒图时 agent 会自动剥图降级为纯文本。
+            let explicit_vision = provider
                 .extra
                 .get("capabilityOverrides")
                 .and_then(Value::as_object)
@@ -219,26 +221,32 @@ impl ProviderRegistry {
                         .and_then(Value::as_bool)
                         .map(|enabled| (model.clone(), enabled))
                 })
+                .filter(|(_, enabled)| *enabled)
                 .collect::<BTreeMap<_, _>>();
-            for model in provider
+            let declared_models = provider
                 .extra
                 .get("models")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
-            {
-                model_vision_support
-                    .entry(model.to_owned())
-                    .or_insert(provider.supports_vision);
+                .map(str::to_owned)
+                .chain(std::iter::once(provider.model.clone()))
+                .chain(provider.fast_model.clone())
+                .filter(|model| !model.trim().is_empty());
+            let mut model_vision_support = BTreeMap::new();
+            for model in declared_models {
+                let enabled = explicit_vision.get(&model).copied().unwrap_or_else(|| {
+                    provider.supports_vision || heuristic_vision_model(&model)
+                });
+                model_vision_support.insert(model, enabled);
             }
-            model_vision_support
-                .entry(provider.model.clone())
-                .or_insert(provider.supports_vision);
             let manual_vision = model_vision_support
                 .get(&provider.model)
                 .copied()
-                .unwrap_or(provider.supports_vision);
+                .unwrap_or_else(|| {
+                    provider.supports_vision || heuristic_vision_model(&provider.model)
+                });
             let mut capabilities = coomi_engine::ModelCapabilities {
                 context_window: provider.context_window.unwrap_or(256_000),
                 effective_context_window_percent: provider
@@ -422,6 +430,30 @@ impl ProviderRegistry {
                 .find(|provider| provider.id.eq_ignore_ascii_case(id))
         })
     }
+}
+
+/// 模型名保守视觉能力推断（仅用于未显式配置时的兜底）。
+fn heuristic_vision_model(model: &str) -> bool {
+    let name = model.to_ascii_lowercase();
+    const HINTS: [&str; 26] = [
+        "vision",
+        "-vl", "vl-", "/vl", "vlm",
+        "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6",
+        "o3", "o4-mini",
+        "claude",
+        "gemini",
+        "glm-4v", "glm-5v", "glm-4.5v",
+        "pixtral",
+        "internvl",
+        "minicpm-v",
+        "llava",
+        "qwen2-vl", "qwen2.5-vl", "qwen3-vl",
+        "step-1v", "step-2v",
+        "doubao-vision",
+    ];
+    HINTS.iter().any(|hint| name.contains(hint))
+        || name.contains("multimodal")
+        || name.contains("omni")
 }
 
 fn apply_model_context_window(provider: &mut ProviderConfig) {

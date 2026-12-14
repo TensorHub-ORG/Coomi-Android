@@ -84,6 +84,11 @@
   --bg-elevated: #ffffff;
   --user-bubble: var(--blue);
   --user-text: #ffffff;
+  /* 文本选中高亮：普通正文区与彩色用户气泡分开配对，避免白字撞浅底 */
+  --selection-bg: #dce7f9;
+  --selection-text: #1b1e23;
+  --user-selection-bg: #dce7f9;
+  --user-selection-text: #163a82;
   --radius: var(--r-card);
   --radius-sm: var(--r-md);
   --radius-xs: var(--r-sm);
@@ -133,6 +138,10 @@
     --bg-elevated: #1f232a;
     --user-bubble: var(--blue);
     --user-text: #ffffff;
+    --selection-bg: #294173;
+    --selection-text: #ffffff;
+    --user-selection-bg: #162952;
+    --user-selection-text: #ffffff;
   }
 :root[data-theme='book'] {
   color-scheme: light;
@@ -158,6 +167,10 @@
   --bg-input: #f1eadc;
   --bg-elevated: #fffaf0;
   --user-bubble: #496957;
+  --selection-bg: #cdddcf;
+  --selection-text: #202821;
+  --user-selection-bg: #e7efe4;
+  --user-selection-text: #253d30;
 }
 :root[data-theme='orange'] {
   color-scheme: light;
@@ -183,6 +196,10 @@
   --bg-input: #fff7f1;
   --bg-elevated: #ffffff;
   --user-bubble: #a94f12;
+  --selection-bg: #f6dcc9;
+  --selection-text: #28231f;
+  --user-selection-bg: #ffefe2;
+  --user-selection-text: #6e2d05;
 }
 :root[data-theme='ink'] {
   color-scheme: dark;
@@ -195,6 +212,7 @@
   --danger: #e07168; --danger-soft: #3b2423; --danger-border: #673b39;
   --code-bg: #151e1b; --code-text: #d3ddd6; --code-bg-dark: #080d0b;
   --bg-card: #141d19; --bg-input: #17211d; --bg-elevated: #1b2621; --user-bubble: #397e62;
+  --selection-bg: #224d3d; --selection-text: #f0f6f2; --user-selection-bg: #133126; --user-selection-text: #e8f5ee;
   --shadow-1: 0 2px 8px rgba(0,0,0,.32); --shadow-2: 0 7px 26px rgba(0,0,0,.48); --shadow-sheet: 0 -10px 44px rgba(0,0,0,.56); --shadow-drawer: 10px 0 44px rgba(0,0,0,.56);
 }
 :root[data-theme='abyss'] {
@@ -208,6 +226,7 @@
   --danger: #ed746e; --danger-soft: #3d2425; --danger-border: #693a3b;
   --code-bg: #101c26; --code-text: #cedae2; --code-bg-dark: #060c11;
   --bg-card: #111d27; --bg-input: #14212c; --bg-elevated: #172631; --user-bubble: #247b91;
+  --selection-bg: #1a4759; --selection-text: #eef6fa; --user-selection-bg: #0c2f3b; --user-selection-text: #e8f6fa;
   --shadow-1: 0 2px 8px rgba(0,0,0,.34); --shadow-2: 0 7px 26px rgba(0,0,0,.5); --shadow-sheet: 0 -10px 44px rgba(0,0,0,.58); --shadow-drawer: 10px 0 44px rgba(0,0,0,.58);
 }
 :root[data-theme='ember'] {
@@ -221,6 +240,7 @@
   --danger: #e47569; --danger-soft: #422624; --danger-border: #6d3c37;
   --code-bg: #211b18; --code-text: #ddd3cc; --code-bg-dark: #0d0b0a;
   --bg-card: #201a18; --bg-input: #241e1b; --bg-elevated: #29221f; --user-bubble: #98583a;
+  --selection-bg: #543324; --selection-text: #f7f2ee; --user-selection-bg: #3b1e12; --user-selection-text: #fff4ec;
   --shadow-1: 0 2px 8px rgba(0,0,0,.34); --shadow-2: 0 7px 26px rgba(0,0,0,.5); --shadow-sheet: 0 -10px 44px rgba(0,0,0,.58); --shadow-drawer: 10px 0 44px rgba(0,0,0,.58);
 }
 :root[data-theme='celadon'] {
@@ -231,6 +251,7 @@
   --blue: #39745d; --blue-press: #2d5d4a; --blue-soft: #deeee6; --blue-soft-2: #cde3d7; --blue-border: #a9c9b8;
   --orange: #b66f4f; --orange-soft: #f5e9e2; --orange-border: #dfc1b2;
   --bg-card: #ffffff; --bg-input: #f0f5f2; --bg-elevated: #ffffff; --user-bubble: #39745d;
+  --selection-bg: #cde3d7; --selection-text: #1c2822; --user-selection-bg: #e3f2ea; --user-selection-text: #1e4637;
 }
 :root[data-theme='linen'] {
   color-scheme: light;
@@ -240,6 +261,7 @@
   --blue: #4f607f; --blue-press: #3e4c67; --blue-soft: #e6eaf1; --blue-soft-2: #d7dde8; --blue-border: #b9c3d4;
   --orange: #b66b4e; --orange-soft: #f4e8e2; --orange-border: #ddbeb1;
   --bg-card: #fffefa; --bg-input: #f4f2ed; --bg-elevated: #fffefa; --user-bubble: #4f607f;
+  --selection-bg: #d7dde8; --selection-text: #1f242c; --user-selection-bg: #e7ecf4; --user-selection-text: #25344f;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 /* 点击不出现蓝色高亮方块：WebView 的 tap highlight / focus ring 全部去掉，
@@ -250,7 +272,10 @@ button, a, [role="button"], input, textarea, select, label {
   -webkit-tap-highlight-color: transparent !important;
   -webkit-touch-callout: none;
 }
-::selection { background: var(--blue-soft); }
+::selection {
+  background: var(--selection-bg, var(--blue-soft-2));
+  color: var(--selection-text, var(--text));
+}
 html, body, #app { height: 100%; margin: 0; }
 body {
   background: var(--bg);
@@ -311,12 +336,22 @@ h1, h2, h3 { margin: 0; font-weight: 650; }
   padding: 11px 13px; overflow-x: auto; white-space: pre; margin: 0;
   -webkit-overflow-scrolling: touch;
 }
+.code::-webkit-scrollbar-track { margin-inline: 8px; }
 
-/* 移动端隐藏全部滚动条：WebView 会在右缘渲染深色拇指条，
-   在浅色主题下呈现为一条黑边（全局规则，scoped 写法无法命中伪元素）。 */
-::-webkit-scrollbar { width: 4px; height: 4px; }
-::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 2px; }
+/* 细长悬浮圆角滚动条：视觉宽度 3px，左右各留 1px 呼吸缝，不贴边、不刺眼。 */
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-3) 44%, transparent);
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-3) 68%, transparent);
+  background-clip: content-box;
+}
 ::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-corner { background: transparent; }
 
 /* ── 动效：瀑布流的基本单元 ── */
 @keyframes coomi-cascade {
@@ -419,6 +454,7 @@ h1, h2, h3 { margin: 0; font-weight: 650; }
 .md hr { border: none; border-top: 1px solid var(--border); margin: 1.1em 0; }
 .md table { width: 100%; border-collapse: collapse; font-size: 13.5px; margin: 0.7em 0; display: block; overflow-x: auto; }
 .md th, .md td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; }
+.md td code, .md th code { white-space: nowrap; }
 .md th { background: var(--fill); font-weight: 600; }
 
 /* ── 极简界面模式（ChatView 根节点挂 .minimal-ui）──
@@ -451,6 +487,7 @@ h1, h2, h3 { margin: 0; font-weight: 650; }
   --danger:#ff6b6b; --danger-soft:#2c1517; --danger-border:#6b2b2b;
   --code-bg:#12161a; --code-text:#cfe3f0; --code-bg-dark:#07090a; --bg-card:#0b0d0f;
   --bg-input:#12161a; --bg-elevated:#12161a; --user-bubble:#1a1f25; --user-text:#e8edf2;
+  --selection-bg:#4d3216; --selection-text:#fff6eb; --user-selection-bg:#ff9d3d; --user-selection-text:#0b0d0f;
   --term-think:#fff; --term-output:#ff9d3d; --term-tool:#ff9d3d;
 }
 :root[data-theme="terminal-light"]:not([data-custom-appearance="true"]) {
@@ -462,6 +499,7 @@ h1, h2, h3 { margin: 0; font-weight: 650; }
   --danger:#b3261e; --danger-soft:#fbeae8; --danger-border:#e0b4b0;
   --code-bg:#f5f5f5; --code-text:#000; --code-bg-dark:#ebebeb; --bg-card:#fff;
   --bg-input:#f5f5f5; --bg-elevated:#fff; --user-bubble:#ebebeb; --user-text:#000;
+  --selection-bg:#d2d2d2; --selection-text:#000; --user-selection-bg:#1a1a1a; --user-selection-text:#fff;
   --term-think:#000; --term-output:#000; --term-tool:#000;
 }
 :root[data-theme="terminal-dark"]:not([data-custom-appearance="true"]) :is(.primary, .send, .channel-tabs button.selected),

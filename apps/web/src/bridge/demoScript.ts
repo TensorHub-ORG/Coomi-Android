@@ -44,6 +44,7 @@ async function runTool(ctx: DemoCtx, t: ToolSpec): Promise<void> {
 
 function usage(input: number, output: number, ratio: number): AgentEvent {
   const contextWindow = 128_000
+  const used = Math.round(contextWindow * ratio)
   return {
     event_type: 'usage_update',
     usage: {
@@ -51,8 +52,23 @@ function usage(input: number, output: number, ratio: number): AgentEvent {
       output_tokens: output,
       total_tokens: input + output,
       context_ratio: ratio,
-      context_used_tokens: Math.round(contextWindow * ratio),
+      context_used_tokens: used,
       context_window_tokens: contextWindow,
+      cache_hit_rate: 0.62,
+      cache_data_available: true,
+      turn_cache_hit_rate: 0.71,
+      turn_cache_data_available: true,
+      turn_rate_tps: 48.2,
+      turn_elapsed_ms: 3600,
+      turn_output_tokens: output,
+    },
+    context_categories: {
+      messages: Math.round(used * 0.44),
+      system_tools: Math.round(used * 0.25),
+      skills: Math.round(used * 0.13),
+      mcp_tools: Math.round(used * 0.09),
+      system_prompt: Math.round(used * 0.06),
+      other: Math.round(used * 0.03),
     },
   }
 }

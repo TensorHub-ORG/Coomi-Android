@@ -76,10 +76,9 @@ public final class CrashLog {
             writer.close();
             mirrorAppend(context, "crash.log", builder.toString());
             Log.e(TAG, "crash written to " + log.getAbsolutePath());
-            // 崩溃自动反馈：同步写入 Outbox（进程随时会死），随后尽力即时上传；
-            // 未发出的记录在下次启动时由 Application 自动补传——覆盖
-            // 「第一次崩溃太快、第二次启动必须提交」的要求。
-            FeedbackManager.recordCrash(context, thread.getName(), stackText);
+            // 崩溃本地暂存：仅落盘待确认摘要，崩溃过程不发网络请求；
+            // 下次任意前台界面打开时立即删除该文件并询问用户是否愿意上报。
+            FeedbackManager.savePendingCrash(context, thread.getName(), stackText);
         } catch (Throwable ignored) {
         }
     }

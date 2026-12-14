@@ -3,6 +3,7 @@ import { createPinia } from 'pinia'
 import App from './App.vue'
 import { router } from './router'
 import { installSystemBackHandler } from './bridge/navigation'
+import { reportErrorToNative } from './bridge/feedback'
 import { readThemeMode, applyTheme, type ThemeMode } from './stores/config'
 import './styles/global.css'
 
@@ -11,6 +12,7 @@ const CUSTOM_PROPERTIES = [
   '--fill-strong', '--fill-press', '--border', '--border-strong', '--text', '--text-2', '--text-3',
   '--code-text', '--blue', '--blue-press', '--blue-soft', '--blue-soft-2', '--blue-border',
   '--accent', '--accent-hover', '--accent-soft', '--accent-border', '--user-bubble', '--user-text',
+  '--selection-bg', '--selection-text', '--user-selection-bg', '--user-selection-text',
   '--ok', '--ok-soft', '--warn', '--warn-soft', '--orange', '--orange-soft', '--orange-border',
   '--danger', '--danger-soft', '--danger-border',
 ]
@@ -75,7 +77,19 @@ function applyAppearance(config: AppearanceConfig) {
       root.style.setProperty('--accent-hover', mixColor(accent, '#000000', 0.18))
       root.style.setProperty('--accent-soft', mixColor(accent, surface, 0.86))
       root.style.setProperty('--accent-border', mixColor(accent, surface, 0.58))
-      root.style.setProperty('--user-text', contrastText(accent))
+      const userText = contrastText(accent)
+      root.style.setProperty('--user-text', userText)
+      const selectionBg = mixColor(accent, surface, 0.72)
+      root.style.setProperty('--selection-bg', selectionBg)
+      root.style.setProperty('--selection-text', contrastText(selectionBg))
+      if (userText === '#ffffff') {
+        const userSelBg = mixColor(accent, '#ffffff', 0.82)
+        root.style.setProperty('--user-selection-bg', userSelBg)
+        root.style.setProperty('--user-selection-text', mixColor(accent, '#000000', 0.45))
+      } else {
+        root.style.setProperty('--user-selection-bg', mixColor(accent, '#000000', 0.65))
+        root.style.setProperty('--user-selection-text', '#ffffff')
+      }
     }
     if (valid(success) && valid(surface)) root.style.setProperty('--ok-soft', mixColor(success, surface, 0.86))
     if (valid(warning) && valid(surface)) {
@@ -143,6 +157,61 @@ function initTheme() {
   else mq.addListener(onChange)
 }
 
+function installGlobalErrorPrompt(app: ReturnType<typeof createApp>) {
+  let lastKey = ''
+  let lastAt = 0
+
+  const isBenign = (msg: string) => {
+    const lower = msg.toLowerCase()
+    return !msg.trim()
+      || lower.includes('resizeobserver loop')
+      || lower.includes('aborterror')
+      || lower.includes('failed to fetch')
+      || lower.includes('load failed')
+      || lower.includes('networkerror')
+      || lower.includes('script error.')
+  }
+
+  const dispatch = (title: string, detail: string) => {
+    const combined = `${title}\n${detail}`.trim()
+    if (isBenign(combined)) return
+    const key = title.slice(0, 120)
+    const now = Date.now()
+    if (key === lastKey && now - lastAt < 30_000) return
+    lastKey = key
+    lastAt = now
+    reportErrorToNative('runtime_error', title.slice(0, 160), detail.slice(0, 4000))
+  }
+
+  app.config.errorHandler = (err, _instance, info) => {
+    console.error('[Coomi Vue Error]', info, err)
+    const msg = err instanceof Error ? err.message : String(err)
+    const stack = err instanceof Error && err.stack ? err.stack : ''
+    dispatch(`界面运行异常：${msg || info}`, [info ? `hook: ${info}` : '', stack || msg].filter(Boolean).join('\n'))
+  }
+
+  window.addEventListener('error', (event) => {
+    const err = event.error
+    const msg = (err instanceof Error ? err.message : event.message) || ''
+    const stack = err instanceof Error && err.stack
+      ? err.stack
+      : `${event.filename || ''}:${event.lineno || 0}:${event.colno || 0}`
+    dispatch(`运行异常：${msg}`, `${msg}\n${stack}`.trim())
+  })
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason
+    if (reason && typeof reason === 'object' && 'name' in reason && (reason as { name?: string }).name === 'AbortError') {
+      return
+    }
+    const msg = reason instanceof Error ? reason.message : String(reason ?? '')
+    const stack = reason instanceof Error && reason.stack ? reason.stack : msg
+    dispatch(`异步任务异常：${msg}`, stack)
+  })
+}
+
 initTheme()
 installSystemBackHandler(router)
-createApp(App).use(createPinia()).use(router).mount('#app')
+const app = createApp(App)
+installGlobalErrorPrompt(app)
+app.use(createPinia()).use(router).mount('#app')

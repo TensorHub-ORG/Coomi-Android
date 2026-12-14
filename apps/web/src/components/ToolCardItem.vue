@@ -12,13 +12,14 @@ import { useConfigStore } from '@/stores/config'
 import { asText, toolMeta, toolTarget } from '@/utils/toolMeta'
 import { gsap, prefersReducedMotion } from '@/composables/useGsap'
 import CoomiIcon from './CoomiIcon.vue'
+import HtmlPreviewCard from './HtmlPreviewCard.vue'
 import { registerOverlay, unregisterOverlay } from '@/bridge/overlayStack'
 
 const props = defineProps<{ card: ToolCard }>()
 const config = useConfigStore()
 
 /** 大字段单独成块，不塞进参数表。 */
-const BIG = new Set(['content', 'old_string', 'new_string', 'prompt'])
+const BIG = new Set(['content', 'old_string', 'new_string', 'prompt', 'html'])
 
 /** 收回动画未完成时保持元素可见（否则 v-show 会立即隐藏，动画看不到）。 */
 const collapsing = ref(false)
@@ -311,6 +312,13 @@ onBeforeUnmount(() => {
       <span>{{ card.riskSummary || '需要你授权后才会执行' }}<template v-if="card.access"> · {{ card.access }}</template></span>
     </div>
 
+    <HtmlPreviewCard
+      v-if="card.htmlPreview && card.htmlPreview.html"
+      :title="card.htmlPreview.title"
+      :html="card.htmlPreview.html"
+      :height="card.htmlPreview.height"
+    />
+
     <div v-show="(open || collapsing) && hasBody" ref="bodyRef" class="body">
       <!-- 图片瀑布流：工具产生的图片平铺展示，点击全屏预览 -->
       <div v-if="card.images && card.images.length" class="sec" :class="{ showimg: isShowImage }">
@@ -397,8 +405,9 @@ onBeforeUnmount(() => {
   background: var(--bg); overflow: hidden;
   transition: border-color .16s, background .16s;
 }
-.tool.run { border-color: var(--blue-border); }
-.tool.err { border-color: var(--danger-border); }
+.tool.run,
+.tool.ok,
+.tool.err { border-color: var(--blue-border); }
 .tool.wait { border-color: var(--orange-border); background: var(--orange-soft); }
 
 /* 运行中：左边一条呼吸的光带，比转圈更容易在长时间线里被扫到。 */
@@ -422,9 +431,9 @@ onBeforeUnmount(() => {
   width: 24px; height: 24px; border-radius: 9px;
   background: var(--fill-strong); color: var(--text-2);
 }
-.tile.run { background: var(--blue-soft); color: var(--blue); }
-.tile.ok { background: var(--ok-soft); color: var(--ok); }
-.tile.err { background: var(--danger-soft); color: var(--danger); }
+.tile.run,
+.tile.ok,
+.tile.err { background: var(--blue-soft); color: var(--blue); }
 .tile.wait { background: var(--bg); color: var(--orange); }
 .tile.cancelled { background: var(--fill-strong); color: var(--text-3); }
 .ring {
@@ -461,8 +470,8 @@ onBeforeUnmount(() => {
   display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
   font-size: 11.5px; font-weight: 600; color: var(--text-3);
 }
-.st.run { color: var(--blue); }
-.st.ok { color: var(--ok); }
+.st.run,
+.st.ok { color: var(--blue); }
 .st.err { color: var(--danger); }
 .st.wait { color: var(--orange); }
 .st.cancelled { color: var(--text-3); }

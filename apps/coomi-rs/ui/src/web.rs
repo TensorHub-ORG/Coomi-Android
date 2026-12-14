@@ -82,7 +82,6 @@ use coomi_services::TaskStatus;
 use coomi_services::{Studio, StudioMessage, StudioStore, ToolPermission, WorkItem, record_user_message};
 use coomi_services::generate_cognitive_token;
 use coomi_services::list_installed_skills;
-use coomi_telemetry::Telemetry;
 use coomi_tools::AgentScheduler;
 use coomi_tools::ConfiguredSubAgent;
 use coomi_tools::CoreTools;
@@ -880,11 +879,26 @@ pub async fn serve(
     };
     state.workflow_scheduler.start()?;
     crate::snapshot_schedule::start_snapshot_scheduler(state.home.clone(), state.cwd.clone());
-    let ux_home = state.home.clone();
     refresh_registry_cache_background(state.clone());
     crate::life::start_background(state.home.clone());
-    // 引擎启动时补发上次会话遗留的未上报事件（如进程被系统杀掉前没来得及 flush）。
-    Telemetry::new(&state.home).flush_background();
+    // 后台预热 ProotLinux 环境事实缓存，首条消息发问时直接命中内存，避免冷启阻塞。
+    if cfg!(target_os = "android") {
+        let warmup_home = state.home.clone();
+        let warmup_cwd = state.cwd.clone();
+        tokio::spawn(async move {
+            if let Ok(runtime) = RuntimeManager::open(&warmup_home).and_then(|manager| manager.state())
+                && runtime.backend == RuntimeBackendKind::ProotLinux
+                && runtime.status == coomi_services::RuntimeInstallStatus::Ready
+                && let Some(version) = runtime.active_version
+            {
+                let backend = coomi_services::ProotLinuxBackend {
+                    runtime_root: warmup_home.join("runtime-v2"),
+                    version,
+                };
+                let _ = coomi_services::probe_guest_facts_cached(&backend, &warmup_cwd).await;
+            }
+        });
+    }
     let index = static_dir.join("index.html");
     let files = ServeDir::new(static_dir).not_found_service(ServeFile::new(index));
     let app = Router::new()
@@ -1014,10 +1028,6 @@ pub async fn serve(
         )
         .route("/api/registry", get(registry_index))
         .route("/api/registry/refresh", post(refresh_registry))
-        .route(
-            "/api/settings/telemetry",
-            get(telemetry_get).put(telemetry_set),
-        )
         .route("/api/runtime/installed", get(runtime_installed))
         .route(
             "/api/runtime/v2",
@@ -1089,7 +1099,6 @@ pub async fn serve(
 .route("/api/settings/search", get(get_search_settings).put(set_search_settings))
 .route("/api/notes", get(get_notes))
 .route("/api/notes/{id}", get(get_note).put(put_note).delete(remove_note))
-.route("/api/ux-program/generate", post(ux_program_generate))
 .route("/api/git/check", get(git_check))
 .route("/api/git/status", get(git_status))
 .route("/api/git/diff", get(git_diff))
@@ -1153,10 +1162,6 @@ pub async fn serve(
             get(model_check_get).put(model_check_put),
         )
 .route(
-            "/api/ux-program",
-            get(ux_program_get).put(ux_program_put),
-        )
-.route(
             "/api/git/credentials",
             get(git_credentials_list).post(git_credentials_save),
         )
@@ -1203,7 +1208,6 @@ pub async fn serve(
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     println!("Coomi Rust bridge {BRIDGE_VERSION} listening on http://127.0.0.1:{port}");
-    tokio::spawn(crate::ux_profile::startup_refresh(ux_home));
 
     // 引擎被终止（SIGTERM/SIGINT，如 app 退出时 Android 侧 destroy）时，
     // 先清理所有由引擎启动的工具进程，再退出 —— 满足“关闭 app 后全部终止”。
@@ -2404,8 +2408,18 @@ struct StudioAgentObserver {
 impl AgentObserver for StudioAgentObserver {
     fn on_event(&self, event: &AgentEvent) {
         let payload = match event {
-            AgentEvent::Text(text) | AgentEvent::TextDelta(text) => json!({"event_type":"studio_text_delta","member_id":self.member_id,"content":text}),
-            AgentEvent::ReasoningDelta(text) => json!({"event_type":"studio_reasoning_delta","member_id":self.member_id,"content":text}),
+            AgentEvent::Text(text) | AgentEvent::TextDelta(text) => {
+                if text.is_empty() {
+                    return;
+                }
+                json!({"event_type":"studio_text_delta","member_id":self.member_id,"content":text})
+            }
+            AgentEvent::ReasoningDelta(text) => {
+                if text.is_empty() {
+                    return;
+                }
+                json!({"event_type":"studio_reasoning_delta","member_id":self.member_id,"content":text})
+            }
             AgentEvent::ToolStarted(call) => json!({"event_type":"studio_tool_start","member_id":self.member_id,"call_id":call.id,"tool_name":call.name,"arguments":call.arguments}),
             AgentEvent::ToolFinished { call, result } => json!({"event_type":"studio_tool_done","member_id":self.member_id,"call_id":call.id,"tool_name":call.name,"result_preview":preview(&result.output),"is_error":!result.success,"images":result.images.iter().map(|image|image.data_url()).collect::<Vec<_>>()}),
             AgentEvent::StreamReset => json!({"event_type":"studio_stream_reset","member_id":self.member_id}),
@@ -2598,9 +2612,13 @@ async fn runtime_doctor(State(state): State<AppState>) -> Result<Json<Value>, Ap
                 runtime_root: state.home.join("runtime-v2"),
                 version,
             };
-            coomi_services::probe_guest_facts(&backend, &state.cwd)
+            let probed = coomi_services::probe_guest_facts(&backend, &state.cwd)
                 .await
-                .ok()
+                .ok();
+            if let Some(ref f) = probed {
+                coomi_services::cache_guest_facts(&backend, &state.cwd, f);
+            }
+            probed
         } else {
             None
         }
@@ -4618,6 +4636,8 @@ struct MemoryEdit {
     scope: MemoryScope,
     #[serde(rename = "type")]
     memory_type: MemoryType,
+    #[serde(default)]
+    annotation: Option<String>,
 }
 
 fn memory_json(memory: coomi_services::Memory) -> Value {
@@ -4628,6 +4648,7 @@ fn memory_json(memory: coomi_services::Memory) -> Value {
         "scope": memory.scope,
         "type": memory.memory_type,
         "lifecycle": memory.lifecycle,
+        "annotation": memory.annotation,
         "hit_count": memory.hit_count,
         "last_triggered": memory.last_triggered,
         "created": memory.created,
@@ -4656,12 +4677,13 @@ async fn create_memory(
         return Err(ApiError::bad_request("memory already exists"));
     }
     manager
-        .save(
+        .save_with_annotation(
             body.scope,
             name,
             &body.description,
             body.memory_type,
             &body.content,
+            body.annotation.as_deref(),
         )
         .map_err(|error| ApiError::bad_request(format!("failed to save memory: {error:#}")))?;
     Ok(Json(json!({"ok": true})))
@@ -4682,12 +4704,13 @@ async fn update_memory(
             .map_err(|error| ApiError::internal(format!("failed to move memory: {error:#}")))?;
     }
     manager
-        .save(
+        .save_with_annotation(
             body.scope,
             &name,
             &body.description,
             body.memory_type,
             &body.content,
+            body.annotation.as_deref(),
         )
         .map_err(|error| ApiError::bad_request(format!("failed to save memory: {error:#}")))?;
     Ok(Json(json!({"ok": true})))
@@ -4756,30 +4779,6 @@ async fn fetch_first(urls: &[String]) -> Option<Value> {
         }
     }
     None
-}
-
-// ─────────────────────────── 匿名统计设置 ───────────────────────────
-
-/// 匿名使用统计开关状态。
-async fn telemetry_get(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let telemetry = Telemetry::new(&state.home);
-    Ok(Json(json!({ "enabled": telemetry.enabled() })))
-}
-
-/// 设置匿名使用统计开关：{ "enabled": true|false }。
-/// 关闭后立即停止缓冲与上报；再次开启后重新开始统计。
-async fn telemetry_set(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    let enabled = body
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| ApiError::bad_request("missing enabled: true|false"))?;
-    Telemetry::new(&state.home)
-        .set_enabled(enabled)
-        .map_err(|e| ApiError::internal(format!("failed to save telemetry setting: {e:#}")))?;
-    Ok(Json(json!({ "ok": true, "enabled": enabled })))
 }
 
 /// 停用/启用 MCP server：{ "enabled": true|false }。
@@ -6741,9 +6740,124 @@ async fn websocket_session(socket: WebSocket, state: AppState, session_id: Strin
         production_mode_enabled(&state.home),
     ));
     let writer = tokio::spawn(async move {
-        while let Some(message) = rx.recv().await {
-            if sink.send(message).await.is_err() {
-                break;
+        // 12ms 微批合并高频 text_chunk / reasoning_chunk，降低移动端 WebView 帧开销，
+        // 遇到其它事件或超过 16 KiB 时立即刷新，严格保持事件顺序与最新 event_seq。
+        const COALESCE_MS: u64 = 12;
+        const COALESCE_MAX_BYTES: usize = 16 * 1024;
+        struct PendingChunk {
+            event_type: String,
+            content: String,
+            event_seq: Option<u64>,
+        }
+        fn extract_chunk(msg: &Message) -> Option<PendingChunk> {
+            let Message::Text(text) = msg else {
+                return None;
+            };
+            if !text.contains("\"text_chunk\"") && !text.contains("\"reasoning_chunk\"") {
+                return None;
+            }
+            let value: Value = serde_json::from_str(text.as_str()).ok()?;
+            if value.get("type").and_then(Value::as_str) != Some("event") {
+                return None;
+            }
+            let payload = value.get("payload")?;
+            if payload.as_object().is_some_and(|obj| obj.len() > 3) {
+                return None;
+            }
+            let event_type = payload.get("event_type").and_then(Value::as_str)?;
+            if event_type != "text_chunk" && event_type != "reasoning_chunk" {
+                return None;
+            }
+            let content = payload.get("content").and_then(Value::as_str)?;
+            let event_seq = payload.get("event_seq").and_then(Value::as_u64);
+            Some(PendingChunk {
+                event_type: event_type.to_owned(),
+                content: content.to_owned(),
+                event_seq,
+            })
+        }
+        fn encode_chunk(chunk: PendingChunk) -> Message {
+            let mut payload = json!({
+                "event_type": chunk.event_type,
+                "content": chunk.content,
+            });
+            if let Some(seq) = chunk.event_seq {
+                payload["event_seq"] = json!(seq);
+            }
+            Message::Text(coomi_envelope("event", None, payload).to_string().into())
+        }
+
+        let mut pending: Option<PendingChunk> = None;
+        let sleep = tokio::time::sleep(Duration::from_millis(COALESCE_MS));
+        tokio::pin!(sleep);
+        loop {
+            let next_msg = if pending.is_some() {
+                tokio::select! {
+                    biased;
+                    msg = rx.recv() => Some(msg),
+                    _ = &mut sleep => None,
+                }
+            } else {
+                Some(rx.recv().await)
+            };
+            match next_msg {
+                None => {
+                    if let Some(chunk) = pending.take()
+                        && sink.send(encode_chunk(chunk)).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Some(None) => {
+                    if let Some(chunk) = pending.take() {
+                        let _ = sink.send(encode_chunk(chunk)).await;
+                    }
+                    break;
+                }
+                Some(Some(message)) => {
+                    if let Some(chunk) = extract_chunk(&message) {
+                        match &mut pending {
+                            Some(current) if current.event_type == chunk.event_type => {
+                                current.content.push_str(&chunk.content);
+                                if chunk.event_seq.is_some() {
+                                    current.event_seq = chunk.event_seq;
+                                }
+                                if current.content.len() >= COALESCE_MAX_BYTES {
+                                    if let Some(ready) = pending.take()
+                                        && sink.send(encode_chunk(ready)).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                if let Some(prev) = pending.replace(chunk)
+                                    && sink.send(encode_chunk(prev)).await.is_err()
+                                {
+                                    break;
+                                }
+                                sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + Duration::from_millis(COALESCE_MS));
+                            }
+                            None => {
+                                pending = Some(chunk);
+                                sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + Duration::from_millis(COALESCE_MS));
+                            }
+                        }
+                    } else {
+                        if let Some(prev) = pending.take()
+                            && sink.send(encode_chunk(prev)).await.is_err()
+                        {
+                            break;
+                        }
+                        if sink.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     });
@@ -6840,6 +6954,7 @@ async fn handle_command(
                 context.send_error(envelope_id, "message text is required");
                 return;
             }
+            let attached_images = read_attached_images(&payload, &state.cwd);
             if prompt.eq_ignore_ascii_case("/memory") {
                 context.send_ack(envelope_id);
                 let report = MemoryManager::new(&state.home, &state.cwd).report();
@@ -6929,6 +7044,7 @@ async fn handle_command(
                     &turn_session_id,
                     &turn_prompt,
                     false,
+                    attached_images,
                     Arc::clone(&turn_context),
                     Arc::clone(&turn_task),
                 )
@@ -6989,7 +7105,22 @@ async fn handle_command(
                 .and_then(Value::as_str)
                 .filter(|text| !text.trim().is_empty())
             {
-                context.task.input_queue.push(text.to_owned());
+                let images = read_attached_images(&payload, &state.cwd);
+                if images.is_empty() {
+                    context.task.input_queue.push(text.to_owned());
+                } else {
+                    let listing = payload
+                        .get("images")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    context.task.input_queue.push(format!(
+                        "{text}\n\n<queued_attachments>\n{listing}\n</queued_attachments>"
+                    ));
+                }
             }
             context.send_ack(envelope_id);
         }
@@ -7577,7 +7708,7 @@ async fn retry_turn(
         "no user message to retry"
     );
     task.push_event(json!({"event_type":"connection_retry","attempt":1,"max_attempts":1,"delay":0,"message":"正在恢复上一轮任务"}));
-    run_turn(state, session_id, "", true, context, task).await
+    run_turn(state, session_id, "", true, Vec::new(), context, task).await
 }
 
 /// 重新生成一条 assistant 回复：定位其对应的 user 提问，删除该回复及其后所有
@@ -7612,7 +7743,7 @@ async fn regenerate_response(
     task.push_event(json!({"event_type":"connection_retry","attempt":1,"max_attempts":1,"delay":0,"message":"正在重新生成回复"}));
     // 用 recovery 模式继续：历史已截断到该提问为止，引擎基于保留的提问重新生成回复，
     // 且不会重复追加提问（continue_interrupted_turn 只追加内部恢复提示）。
-    run_turn(state, session_id, "", true, context, task).await
+    run_turn(state, session_id, "", true, Vec::new(), context, task).await
 }
 
 /// 编辑覆盖：定位目标 user 提问（缺省 = 最后一条 user 消息），截断它及其后所有
@@ -7652,7 +7783,7 @@ async fn edit_turn(
     store.save(&session).context("failed to save edited session")?;
     task.push_event(json!({"event_type":"connection_retry","attempt":1,"max_attempts":1,"delay":0,"message":"正在重新执行编辑后的任务"}));
     // 历史已含新提问，recovery 模式从它继续执行且不会重复追加提问。
-    run_turn(state, session_id, "", true, context, task).await
+    run_turn(state, session_id, "", true, Vec::new(), context, task).await
 }
 
 fn undo_history(session: &Session) -> Vec<coomi_engine::ChatMessage> {
@@ -7951,11 +8082,56 @@ async fn dispatch_guide(
     context.task.push_event(json!({"event_type": "turn_end"}));
 }
 
+/// 从 send_message / jump_in 的 payload 里读取附件图片（单张 <= 10 MiB，最多 6 张）。
+fn read_attached_images(payload: &Value, cwd: &Path) -> Vec<(String, Vec<u8>)> {
+    const MAX_BYTES: u64 = 10 * 1024 * 1024;
+    const MAX_COUNT: usize = 6;
+    let mut out = Vec::new();
+    let Some(items) = payload.get("images").and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items.iter().take(MAX_COUNT) {
+        let Some(raw) = item.as_str().map(str::trim).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let path = Path::new(raw);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let media_type = match path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            _ => continue,
+        };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_BYTES {
+            continue;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => out.push((media_type.to_string(), bytes)),
+            Err(error) => eprintln!("[send_message] failed to read image {}: {error}", path.display()),
+        }
+    }
+    out
+}
+
 async fn run_turn(
     state: &AppState,
     session_id: &str,
     prompt: &str,
     recovery: bool,
+    images: Vec<(String, Vec<u8>)>,
     context: Arc<ConnectionContext>,
     task: Arc<SessionTask>,
 ) -> Result<()> {
@@ -8252,9 +8428,10 @@ async fn run_turn(
             .await
     } else {
         agent
-            .run_turn(
+            .run_turn_with_images(
                 &mut session,
                 prompt.to_owned(),
+                images,
                 &provider,
                 &tools,
                 &approval,
@@ -8420,6 +8597,7 @@ struct BrowserObserver {
     billing_provider: String,
     billing_model: String,
     billing_turn: String,
+    saw_visible_text: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -8470,6 +8648,7 @@ impl BrowserObserver {
             context_categories,
             billing_session: String::new(), billing_provider: String::new(), billing_model: String::new(),
             billing_turn: Uuid::new_v4().to_string(),
+            saw_visible_text: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -8913,6 +9092,19 @@ impl AgentObserver for BrowserObserver {
     fn on_event(&self, event: &AgentEvent) {
         match event {
             AgentEvent::Text(content) | AgentEvent::TextDelta(content) => {
+                if content.is_empty() {
+                    return;
+                }
+                if !self
+                    .saw_visible_text
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    if content.trim().is_empty() {
+                        return;
+                    }
+                    self.saw_visible_text
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.task
                     .push_event(json!({"event_type": "text_chunk", "content": content}));
             }
@@ -8921,10 +9113,15 @@ impl AgentObserver for BrowserObserver {
                 self.task.push_event(json!({"event_type": "agent_error", "message": message, "is_fatal": true}));
             }
             AgentEvent::ReasoningDelta(content) => {
+                if content.is_empty() {
+                    return;
+                }
                 self.task
                     .push_event(json!({"event_type": "reasoning_chunk", "content": content}));
             }
             AgentEvent::ToolStarted(call) => {
+                self.saw_visible_text
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 if let Some(label) = download_label(call) {
                     self.download_calls
                         .lock()
@@ -8989,7 +9186,7 @@ impl AgentObserver for BrowserObserver {
                     .iter()
                     .map(|image| image.data_url())
                     .collect::<Vec<_>>();
-                self.task.push_event(json!({
+                let mut done_payload = json!({
                     "event_type": "tool_done",
                     "call_id": call.id,
                     "tool_name": call.name,
@@ -8997,7 +9194,15 @@ impl AgentObserver for BrowserObserver {
                     "result_preview": preview(&result.output),
                     "is_error": !result.success,
                     "images": images,
-                }));
+                });
+                if let Some(item) = &result.html_preview {
+                    done_payload["html_preview"] = json!({
+                        "title": item.title,
+                        "html": item.html,
+                        "height": item.height,
+                    });
+                }
+                self.task.push_event(done_payload);
             }
             AgentEvent::ModelUsage { total, request } => {
                 if !self.billing_session.is_empty() {
@@ -9030,6 +9235,8 @@ impl AgentObserver for BrowserObserver {
                 self.send_usage();
             }
             AgentEvent::TurnCompleted { total, turn } => {
+                self.saw_visible_text
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 let (elapsed, turn_tokens) = if let Ok(mut state) = self.usage.lock() {
                     state.input_tokens = total.input_tokens;
                     state.cached_input_tokens = total.cached_input_tokens;
@@ -9075,6 +9282,8 @@ impl AgentObserver for BrowserObserver {
                 }));
             }
             AgentEvent::StreamReset => {
+                self.saw_visible_text
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 self.task.push_event(json!({"event_type": "stream_reset"}));
             }
             AgentEvent::CompactionCompleted {
@@ -9118,6 +9327,8 @@ impl AgentObserver for BrowserObserver {
                 self.send_usage();
             }
             AgentEvent::ModelStarted { round, .. } => {
+                self.saw_visible_text
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 if *round == 1
                     && let Ok(mut state) = self.usage.lock()
                 {
@@ -9350,26 +9561,29 @@ This map is shared with the main Agent and sub-agents. Skills add task-specific 
             prompt.push_str(
                 "\n\nRuntime: shell commands run inside the active Debian ProotLinux guest. The verified PRoot launcher is available as `/usr/local/bin/proot` and `COOMI_PROOT_HOST=/usr/local/bin/proot`; do not infer the backend from legacy Termux paths.",
             );
-            // 环境事实卡：真实执行一次探测，给出当前 guest 的工具链与挂载健康状态。
+            // 环境事实卡：读取进程级缓存的轻量探测结果（无外网 curl 阻塞），避免每轮对话冷启 Proot。
             if let Some(version) = runtime.active_version.clone() {
                 let backend = coomi_services::ProotLinuxBackend {
                     runtime_root: home.join("runtime-v2"),
                     version,
                 };
                 if let Ok(facts) =
-                    coomi_services::probe_guest_facts(&backend, cwd).await
+                    coomi_services::probe_guest_facts_cached(&backend, cwd).await
                 {
                     prompt.push_str(&format!(
-                        "\nRuntime facts (live probe): shell={}, python={}, git={}, node={}, curl={}, network={}, workspace={}, tmp={}.",
+                        "\nRuntime facts (cached probe): shell={}, python={}, git={}, node={}, curl={}, workspace={}, tmp={}",
                         if facts.sh { "ok" } else { "BROKEN" },
                         facts.python.as_deref().unwrap_or("-"),
                         facts.git.as_deref().unwrap_or("-"),
                         facts.node.as_deref().unwrap_or("-"),
                         facts.curl.as_deref().unwrap_or("-"),
-                        facts.network.as_deref().unwrap_or("-"),
                         if facts.workspace { "ok" } else { "missing" },
                         if facts.tmp_writable { "writable" } else { "unwritable" },
                     ));
+                    if let Some(network) = facts.network.as_deref() {
+                        prompt.push_str(&format!(", network={network}"));
+                    }
+                    prompt.push('.');
                 }
             }
         }
@@ -10395,6 +10609,7 @@ mod tests {
             vision_degraded: Arc::new(StdMutex::new(HashSet::new())),
             registry_cache: Arc::new(StdMutex::new(None)),
             workflow_scheduler: crate::workflow::WorkflowScheduler::new(&home),
+            mcp_runtime: Arc::new(McpRuntime::default()),
             studio_approvals: Arc::new(StdMutex::new(HashMap::new())),
             studio_runs: Arc::new(StdMutex::new(HashMap::new())),
             studio_events: Arc::new(StdMutex::new(HashMap::new())),
@@ -10552,24 +10767,6 @@ async fn git_ai_config_save(
 
 fn git_ai_config_path(home: &Path) -> PathBuf {
     home.join("config").join("git-ai.json")
-}
-
-async fn ux_program_generate(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    if crate::ux_profile::is_busy() {
-        return Err(ApiError::conflict("profile generation already running"));
-    }
-    let registry = ProviderRegistry::load(&providers_path(&state.home))
-        .map_err(|error| ApiError::bad_request(format!("provider unavailable: {error}")))?;
-    let selector = body.get("provider_id").and_then(Value::as_str).map(str::trim);
-    let provider_config = registry
-        .resolve(selector)
-        .map_err(|error| ApiError::bad_request(format!("provider unavailable: {error}")))?;
-    crate::ux_profile::start_generate(state.home.clone(), provider_config)
-        .map_err(|error| ApiError::conflict(format!("{error:#}")))?;
-    Ok(Json(json!({ "ok": true, "busy": true })))
 }
 
 async fn git_remotes(State(state): State<AppState>) -> Result<Json<Vec<RemoteInfo>>, ApiError> {
@@ -12304,35 +12501,6 @@ async fn git_credentials_list(
 ) -> Result<Json<Vec<(String, Vec<String>)>>, ApiError> {
     let store = CredentialStore::new(state.home.clone());
     Ok(Json(store.list_keys()))
-}
-
-async fn ux_program_put(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>, ApiError> {
-    if let Some(consent) = body.get("consent").and_then(Value::as_str) {
-        crate::ux_profile::set_consent(&state.home, consent)
-            .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
-        if consent == "joined" {
-            crate::ux_profile::upload(&state.home);
-        }
-    }
-    if let Some(auto_update) = body.get("auto_update").and_then(Value::as_bool) {
-        crate::ux_profile::set_auto_update(&state.home, auto_update)
-            .map_err(|error| ApiError::internal(format!("{error:#}")))?;
-    }
-    if let Some(exit_reason) = body.get("exit_reason").and_then(Value::as_str) {
-        let _ = crate::ux_profile::set_exit_reason(&state.home, exit_reason);
-    }
-    if let Some(never_ask) = body.get("never_ask").and_then(Value::as_bool) {
-        crate::ux_profile::set_never_ask(&state.home, never_ask)
-            .map_err(|error| ApiError::internal(format!("{error:#}")))?;
-    }
-    Ok(Json(json!({ "ok": true, "summary": crate::ux_profile::summary(&state.home) })))
-}
-
-async fn ux_program_get(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(crate::ux_profile::summary(&state.home)))
 }
 
 async fn experience_settings_set(

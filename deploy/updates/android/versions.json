@@ -1,6 +1,14 @@
 {
   "versions": [
     {
+      "version": "1.5.0",
+      "file": "Coomi-Android-arm64-v1.5.0.apk",
+      "size": 356478914,
+      "url": "https://gh-proxy.com/https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0/Coomi-Android-arm64-v1.5.0.apk",
+      "githubUrl": "https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0/Coomi-Android-arm64-v1.5.0.apk",
+      "serverUrl": "https://updates.septemc.com/coomi/android/Coomi-Android-arm64-v1.5.0.apk"
+    },
+    {
       "version": "1.4.9-fix.6",
       "file": "Coomi-Android-arm64-v1.4.9-fix.6.apk",
       "size": 356119512,

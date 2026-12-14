@@ -124,5 +124,43 @@ test('session snapshots survive late restores, background ACKs and engine sequen
   requests.get(a)(snapshot([],1,false,[]))
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(store.timeline.length,0,'another window undo must refresh even after a sequence reset')
+
+  // Streaming format compatibility regression: crux-alpha interleaved empty text_chunk frames,
+  // leading whitespace before tool calls, XML-stripped empty assistant_message, and blank history items.
+  event({event_seq:2,event_type:'user_message',message_id:'u2',content:'check'})
+  event({event_seq:3,event_type:'reasoning_chunk',content:'We'})
+  event({event_seq:4,event_type:'text_chunk',content:''})
+  event({event_seq:5,event_type:'reasoning_chunk',content:' need to check'})
+  event({event_seq:6,event_type:'text_chunk',content:''})
+  event({event_seq:7,event_type:'text_chunk',content:'\n\n'})
+  event({event_seq:8,event_type:'reasoning_end'})
+  event({event_seq:9,event_type:'assistant_message',message_id:'m_r1',content:'',reasoning:'We need to check',reasoning_state:'complete'})
+  event({event_seq:10,event_type:'tool_start',call_id:'tc1',tool_name:'local_ocr',arguments:{}})
+  event({event_seq:11,event_type:'tool_done',call_id:'tc1',tool_name:'local_ocr',elapsed:0.1,result_preview:'ok',is_error:false})
+  event({event_seq:12,event_type:'reasoning_chunk',content:'Now answering'})
+  event({event_seq:13,event_type:'text_chunk',content:''})
+  event({event_seq:14,event_type:'text_chunk',content:'<dots_function_call>tmp</dots_function_call>'})
+  event({event_seq:15,event_type:'assistant_message',message_id:'m_xml',content:'',reasoning:'Now answering',reasoning_state:'complete'})
+  event({event_seq:16,event_type:'text_chunk',content:'Final clean answer'})
+  event({event_seq:17,event_type:'assistant_message',message_id:'m_final',content:'Final clean answer'})
+  event({event_seq:18,event_type:'turn_end'})
+
+  const reasonings = store.timeline.filter(t => t.kind === 'reasoning')
+  const assistants = store.timeline.filter(t => t.kind === 'assistant')
+  assert.deepEqual(reasonings.map(r => r.content), ['We need to check', 'Now answering'], 'empty text_chunk must never split reasoning into 2-char orphans')
+  assert.deepEqual(assistants.map(x => x.content), ['Final clean answer'], 'blank and XML-stripped assistant cards must never linger')
+
+  // Historical restore ignores whitespace-only assistant content & reasoning
+  const c = '33333333-3333-4333-8333-333333333333'
+  const openingC = store.openSession(c)
+  requests.get(c)(snapshot([], 0, false, [
+    {id:'u3',role:'user',content:'old'},
+    {id:'a_ws',role:'assistant',content:'  \n  ',reasoning:'   '},
+    {id:'a_ok',role:'assistant',content:'kept',reasoning:'valid thought'},
+  ]))
+  await openingC
+  assert.deepEqual(store.timeline.filter(t => t.kind === 'assistant').map(t => t.content), ['kept'])
+  assert.deepEqual(store.timeline.filter(t => t.kind === 'reasoning').map(t => t.content), ['valid thought'])
+
   store.flushPersistence(); store.disconnect()
 })

@@ -359,6 +359,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64",
  "chrono",
  "futures-util",
  "md5",

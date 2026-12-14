@@ -48,6 +48,17 @@ onBeforeUnmount(() => window.removeEventListener('coomi:appearance-changed', syn
           <CoomiIcon v-if="config.mottoFont === font.value" name="check" :size="17" class="tick" />
         </button>
       </div>
+      <p class="sec-label motto-label">会话瀑布流样式</p>
+      <div class="group">
+        <button class="row" role="switch" :aria-checked="config.waterfallCardFrame" @click="config.setWaterfallCardFrame(!config.waterfallCardFrame)">
+          <span class="ri" :class="{ on: config.waterfallCardFrame }"><CoomiIcon name="chat" :size="17" /></span>
+          <span class="rt">
+            <span class="rmain">会话瀑布流卡片底框</span>
+            <span class="rsub">{{ config.waterfallCardFrame ? '开启：AI 回复带卡片底框' : '关闭：AI 回复无底框直出' }}</span>
+          </span>
+          <span class="sw" :class="{ on: config.waterfallCardFrame }" />
+        </button>
+      </div>
     </main>
   </div>
 </template>
@@ -70,5 +81,18 @@ onBeforeUnmount(() => window.removeEventListener('coomi:appearance-changed', syn
 .rmain { font-size: 14.5px; font-weight: 550; color: var(--text); }
 .rsub { font-size: 12.2px; line-height: 1.5; color: var(--text-3); }
 .tick { flex-shrink: 0; color: var(--blue); }
+.sw {
+  position: relative; flex-shrink: 0; width: 42px; height: 24px;
+  border-radius: 999px; background: var(--fill-strong);
+  transition: background .18s ease;
+}
+.sw::after {
+  content: ''; position: absolute; top: 3px; left: 3px;
+  width: 18px; height: 18px; border-radius: 50%;
+  background: var(--bg); box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+  transition: transform .18s cubic-bezier(.22, .68, .19, 1);
+}
+.sw.on { background: var(--blue); }
+.sw.on::after { transform: translateX(18px); }
 .note { margin: 12px 4px 0; font-size: 12px; line-height: 1.6; color: var(--text-3); }
 </style>

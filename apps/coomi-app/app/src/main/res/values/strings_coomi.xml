@@ -166,7 +166,7 @@
     <string name="coomi_dash_section_support">支持</string>
     <string name="coomi_dash_feedback">问题反馈与诊断</string>
     <string name="coomi_dash_feedback_desc">一键反馈问题、查看反馈记录与诊断信息</string>
-    <string name="coomi_splash_feedback">一键反馈问题</string>
+    <string name="coomi_splash_feedback">上报此错误</string>
     <string name="coomi_dash_prompts">提示词库</string>
     <string name="coomi_dash_prompts_desc">沉淀常用指令与角色设定，聊天中一键复用</string>
     <string name="coomi_dash_ux_program">用户体验改进计划</string>

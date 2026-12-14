@@ -12,6 +12,7 @@
     android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows|flagIncludeNotImportantViews"
     android:canPerformGestures="true"
     android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
     android:description="@string/coomi_accessibility_description"
     android:notificationTimeout="80"
     android:summary="@string/coomi_accessibility_summary" />

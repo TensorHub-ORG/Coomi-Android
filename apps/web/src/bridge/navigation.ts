@@ -14,26 +14,23 @@ export function registerPageBack(router: Router, handler: () => void): () => voi
 
 function applyBack(router: Router, target: BackTarget): void {
   if (target === 'dashboard') {
-    if (window.CoomiAndroid?.openDashboard) window.CoomiAndroid.openDashboard()
-    else {
-      navigation.prepareReturn('/')
-      void router.replace('/')
-    }
+    navigation.prepareReturn('/')
+    void router.replace('/')
     return
   }
   if (target === 'exit') {
     if (window.CoomiAndroid?.closeHostActivity) window.CoomiAndroid.closeHostActivity()
-    else applyBack(router, 'dashboard')
+    else applyBack(router, '/')
     return
   }
   navigation.prepareReturn(target)
   void router.replace(target)
 }
 
-export function goBack(router: Router, fallback: BackTarget = 'dashboard'): void {
+export function goBack(router: Router, fallback: BackTarget = '/'): void {
   if (closeTopOverlay()) return
   const route = router.currentRoute.value
-  applyBack(router, route.path === '/' ? 'dashboard' : navigation.target(route.fullPath, fallback))
+  applyBack(router, route.path === '/' ? '/' : navigation.target(route.fullPath, fallback))
 }
 
 export function systemBack(router: Router): 'handled' | 'native-console' {
