@@ -22,9 +22,16 @@ watch(() => config.allAnimationsOff, (off) => {
   if (off) {
     root.dataset.allAnimationsOff = '1'
     // 不销毁 GSAP 根时间线，否则重新开启动画后新补间也无法播放。
+    // 无限循环补间（如呼吸/漂浮）归位到初始静止态 progress(0)，有限入场/收起补间落到终态 progress(1)。
     gsap.globalTimeline.getChildren(true, true, true).forEach(animation => {
-      animation.progress(1)
-      animation.kill()
+      try {
+        if (typeof animation.repeat === 'function' && animation.repeat() === -1) {
+          animation.progress(0)
+        } else {
+          animation.progress(1)
+        }
+        animation.kill()
+      } catch { /* 已被父时间线销毁的子补间忽略 */ }
     })
     // 触发组件自行清理
     window.dispatchEvent(new CustomEvent('coomi:all-animations-off'))

@@ -1,8 +1,8 @@
 # Coomi
 
-> **当前稳定版：v1.5.0**（Android ARM64，构建号 96）· [下载 APK（GitHub 镜像）](https://gh-proxy.com/https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0/Coomi-Android-arm64-v1.5.0.apk) · [GitHub 原址](https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0/Coomi-Android-arm64-v1.5.0.apk) · [服务器直链](https://updates.septemc.com/coomi/android/Coomi-Android-arm64-v1.5.0.apk) · [官网](https://coomi.septemc.com/)
+> **当前稳定版：v1.5.0-fix.1**（Android ARM64，构建号 97）· [下载 APK（GitHub 镜像）](https://gh-proxy.com/https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0-fix.1/Coomi-Android-arm64-v1.5.0-fix.1.apk) · [GitHub 原址](https://github.com/TensorHub-ORG/Coomi-Android/releases/download/v1.5.0-fix.1/Coomi-Android-arm64-v1.5.0-fix.1.apk) · [服务器直链](https://updates.septemc.com/coomi/android/Coomi-Android-arm64-v1.5.0-fix.1.apk) · [官网](https://coomi.septemc.com/)
 >
-> v1.5.0 稳定版亮点：多模型流式与推理协议 4 层兼容修复、引擎探测预热与连接池提速、全新会话主界面与紧凑侧栏、输入框目录槽与独立权限胶囊、统一蓝色工具卡与瀑布流底框开关、隐私精简、MCP 可视化配置与自动化工作流。
+> v1.5.0-fix.1 修复内容：彻底修复开启「关闭所有动画」导致全屏白屏的严重问题，并优化关闭动画时的 GSAP 补间复位与扇形工具带瞬时切换。
 
 <table align="center">
   <tr>
@@ -35,7 +35,7 @@
 </table>
 
 <p align="center">
-<img alt="source version" src="https://img.shields.io/badge/release-v1.5.0-2563eb?style=flat-square" />
+<img alt="source version" src="https://img.shields.io/badge/release-v1.5.0--fix.1-2563eb?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-0f766e?style=flat-square" />
   <img alt="platform" src="https://img.shields.io/badge/platform-Android%207.0%2B-16a34a?style=flat-square&logo=android&logoColor=white" />
   <img alt="agent" src="https://img.shields.io/badge/agent-Coomi-7c3aed?style=flat-square" />
@@ -69,7 +69,7 @@ Coomi 是一款面向 Android 的 AI Agent 工作环境。可以用于手机上�
 
 ## 快速开始
 
-1. 从 [GitHub Releases](https://github.com/TensorHub-ORG/Coomi-Android/releases) 或[官网](https://coomi.septemc.com/)下载最新稳定版 APK（`Coomi-Android-arm64-v1.5.0.apk`），安装到 Android 7.0+ 的 ARM64 设备。
+1. 从 [GitHub Releases](https://github.com/TensorHub-ORG/Coomi-Android/releases) 或[官网](https://coomi.septemc.com/)下载最新稳定版 APK（`Coomi-Android-arm64-v1.5.0-fix.1.apk`），安装到 Android 7.0+ 的 ARM64 设备。
 2. 打开 App，完成引导：配置模型服务商（Provider）与 API Key，或先跳过、稍后在「对话设置 → Provider 配置」中填写。
 3. 进入对话界面，向 Agent 下达任务——它可以执行命令、读写文件、识别图片、管理 SKILL/MCP。
 

@@ -10,6 +10,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { useRoute } from 'vue-router'
 import { useSessionStore } from '@/stores/session'
 import { useSessionsStore } from '@/stores/sessions'
+import { useConfigStore } from '@/stores/config'
 import { registerOverlay, unregisterOverlay } from '@/bridge/overlayStack'
 import { formatCwdShort } from '@/utils/folderPicker'
 import CoomiIcon from './CoomiIcon.vue'
@@ -22,6 +23,7 @@ const emit = defineEmits<{ open: []; search: [] }>()
 
 const session = useSessionStore()
 const sessions = useSessionsStore()
+const config = useConfigStore()
 const route = useRoute()
 
 interface ToolDef {
@@ -507,7 +509,7 @@ const notchSeamPath = computed(() => {
     </button>
 
     <Teleport to="body">
-      <Transition name="orbit-reveal" :duration="280">
+      <Transition name="orbit-reveal" :duration="config.allAnimationsOff ? 0 : 280">
         <div v-if="opened" class="orbit-layer" :style="overlayStyle" data-context-tools>
           <!-- 遮罩置入同层最底 (z-index: 1)，保证永远不会遮挡 z-index: 10 的关闭锚点或卡片 -->
           <div

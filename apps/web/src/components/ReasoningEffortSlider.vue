@@ -561,17 +561,19 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 /* ── 尊重全局关闭动画与系统减弱动效 ── */
-:global([data-all-animations-off]) .rail-fill,
-:global([data-all-animations-off]) .thumb-anchor,
-:global([data-all-animations-off]) .thumb-knob,
-:global([data-all-animations-off]) .stop-label {
+/* 注意：Vue <style scoped> 中不能写 `:global([attr]) .local`（会被 SFC 编译器截断成 `[attr]` 导致整页 opacity:0 白屏），
+ * 必须使用 `:root[data-all-animations-off] .local` 让编译器正确保留局部作用域属性。 */
+:root[data-all-animations-off] .rail-fill,
+:root[data-all-animations-off] .thumb-anchor,
+:root[data-all-animations-off] .thumb-knob,
+:root[data-all-animations-off] .stop-label {
   transition: none !important;
 }
 
-:global([data-all-animations-off]) .rail-shimmer,
-:global([data-all-animations-off]) .thumb-halo,
-:global([data-all-animations-off]) .thumb-ripple,
-:global([data-all-animations-off]) .spark {
+:root[data-all-animations-off] .rail-shimmer,
+:root[data-all-animations-off] .thumb-halo,
+:root[data-all-animations-off] .thumb-ripple,
+:root[data-all-animations-off] .spark {
   animation: none !important;
   opacity: 0 !important;
 }
